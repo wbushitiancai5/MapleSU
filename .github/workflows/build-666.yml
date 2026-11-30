@@ -1,68 +1,61 @@
-name: Build MapleSU Full (6.6 Android15 GKI)
+name: MapleSU Full Build 6.6 Android15 GKI
 on:
   workflow_dispatch:
     inputs:
       kmi:
-        description: 6.6内核KMI（默认 6.6-android15-6，用uname -r核对）
+        description: KMI (一加Ace5 Pro 默认 6.6-android15-6)
         default: 6.6-android15-6
         required: true
-jobs:
-  build-lkm:
-    runs-on: ubuntu-latest
-    outputs:
-      ko_file: ${{ steps.export-ko.outputs.ko }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build MapleSU LKM 6.6
-        run: |
-          bash ./scripts/build_lkm.sh aarch64 ${{ github.event.inputs.kmi }}
-      - id: export-ko
-        run: echo "ko=out/maple.ko" >> $GITHUB_OUTPUT
-      - uses: actions/upload-artifact@v4
-        with:
-          name: maple-ko-${{ github.event.inputs.kmi }}
-          path: out/maple.ko
 
-  build-apk:
-    runs-on: ubuntu-latest
-    needs: build-lkm
+jobs:
+  build:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: Setup JDK17
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system deps
+        run: |
+          sudo apt update
+          sudo apt install -y clang lld binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+          git curl wget zip unzip jq python3 ca-certificates
+
+      - name: Setup Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          target: aarch64-linux-android
+
+      - name: Setup JDK17 for manager
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
-      - name: Build Debug Manager APK（自带签名，直接安装）
+
+      - name: Build LKM maple.ko
+        run: |
+          bash ./scripts/build_lkm.sh aarch64 ${{ github.event.inputs.kmi }}
+          ls -la out/
+
+      - name: Build Manager Debug APK（完整功能，自带调试签名）
         run: |
           cd manager
           chmod +x gradlew
           ./gradlew clean assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MapleSU-Manager-Debug
-          path: manager/app/build/outputs/apk/debug/app-debug.apk
+          ls -la app/build/outputs/apk/debug/
 
-  package-zip:
-    runs-on: ubuntu-latest
-    needs: [build-lkm, build-apk]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download ko
-        uses: actions/download-artifact@v4
-        with:
-          name: maple-ko-${{ github.event.inputs.kmi }}
-          path: pkg/
-      - name: Download APK
-        uses: actions/download-artifact@v4
-        with:
-          name: MapleSU-Manager-Debug
-          path: pkg/
       - name: Package full zip
         run: |
-          cd pkg
-          zip -r MapleSU-6.6-GKI-${{ github.event.inputs.kmi }}.zip maple.ko app-debug.apk
-      - uses: actions/upload-artifact@v4
+          mkdir -p dist
+          cp out/maple.ko dist/
+          cp manager/app/build/outputs/apk/debug/app-debug.apk dist/MapleSU-Manager.apk
+          cd dist
+          zip -r MapleSU-Full-${{ github.event.inputs.kmi }}.zip maple.ko MapleSU-Manager.apk
+
+      - name: Upload full artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: MapleSU-Full-6.6-GKI
-          path: pkg/MapleSU-6.6-GKI-*.zip
+          name: MapleSU-Full-6.6-${{ github.event.inputs.kmi }}
+          path: dist/MapleSU-Full-*.zip
