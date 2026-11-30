@@ -2,7 +2,7 @@
   "schema": 1,
   "product": "MapleSU",
   "branchSpec": "docs/dual-mode/impl/03-ksu-contract.md §1/§7",
-  "generatedAt": "2026-11-17T13:33:55Z",
+  "generatedAt": "2026-11-28T12:59:39Z",
   "generator": "third_party/kernelsu/scripts/gen_manifest.py@1",
   "upstream": {
     "repo": "https://github.com/tiann/KernelSU",
@@ -13632,11 +13632,14 @@
       "0022-boot-copy-rebuild.patch",
       "0023-boot-backup-optional.patch",
       "0024-boot-empty-origin-restore.patch",
-      "0025-target-kernel-kmi.patch"
+      "0025-target-kernel-kmi.patch",
+      "0026-module-install-transaction.patch",
+      "0027-module-removal-transaction.patch",
+      "0028-native-current-info.patch"
     ],
-    "seriesSha256": "467f4bc2768a67857d2bf26a0c42ff7c66b395768f802d4e2959317de488a6fa",
+    "seriesSha256": "91a318716efe54fce84ffaa5bcb79862b0d9204807cd2ae8323f949e1556f1cf",
     "seriesFile": "patches/7k/series",
-    "aggregateSha256": "abe46d6c8f86d11e9bd844af68241f2af184aff5d75fe6eb22d7950fd20cfb4c",
+    "aggregateSha256": "ff4a77815370bf588c93bb2f9db55b071c3b093a69f0ba056a088e50c8ba566a",
     "aggregateRule": "sha256(concat(sha256(patch_i) for i in order))",
     "entries": [
       {
@@ -14161,6 +14164,45 @@
         ],
         "compile_verified": false,
         "compile_note": "Source generation only; userland compilation and behavior verification await the sole validation owner."
+      },
+      {
+        "name": "0026-module-install-transaction.patch",
+        "sha256": "23545696208d6ed5bf77324406f5bde7e96e0f11e83b8519938fed6db5fce334",
+        "size": 22316,
+        "status": "implemented",
+        "summary": "Restore failed module pending generations and metadata, including boot recovery before execution",
+        "touches": [
+          "userspace/ksud/src/init_event.rs",
+          "userspace/ksud/src/installer.sh",
+          "userspace/ksud/src/module.rs",
+          "userspace/ksud/src/module_install_transaction.rs"
+        ]
+      },
+      {
+        "name": "0027-module-removal-transaction.patch",
+        "sha256": "1e691c3e162b8d422484380fa4f525cd92d8ce59bdc620d174d3d594c600678d",
+        "size": 60807,
+        "status": "implemented",
+        "summary": "Persist exact module removal intent, clean pending and live generations, and retain unfinished cleanup",
+        "touches": [
+          "userspace/ksud/src/hot_install.rs",
+          "userspace/ksud/src/metamodule.rs",
+          "userspace/ksud/src/module.rs",
+          "userspace/ksud/src/module_install_transaction.rs",
+          "userspace/ksud/src/module_removal_transaction.rs"
+        ]
+      },
+      {
+        "name": "0028-native-current-info.patch",
+        "sha256": "bcec656b1abc3d18bd17c30dc60978c9d4dde49223b20f4bb614992d7e1cae4a",
+        "size": 7547,
+        "status": "implemented",
+        "summary": "Read current Normal identity and profile ioctl results without cached or default-profile success",
+        "touches": [
+          "manager/app/src/main/cpp/jni.cc",
+          "manager/app/src/main/cpp/ksu.cc",
+          "manager/app/src/main/cpp/ksu.h"
+        ]
       }
     ],
     "superseded": [
@@ -14229,10 +14271,10 @@
     ]
   },
   "applied": {
-    "treeSha256": "bd6d70685ec7cef4bf9ad91b11b7fb7e5ef08bd6ef1c7a82a07beb22188a8c81",
-    "fileCount": 839,
+    "treeSha256": "1ee03f8243a1f3ec915992d4226a20dc767ceecba237e41dc905b9e56ab11ead",
+    "fileCount": 841,
     "builtBy": "third_party/kernelsu/scripts/apply_patches.py@1",
-    "rebuiltAt": "2026-11-17T13:33:40Z",
+    "rebuiltAt": "2026-11-28T08:33:02Z",
     "uapiVersion": 7,
     "uapiSyncTargets": [
       "kernel/include/uapi",
@@ -14285,7 +14327,7 @@
     "uapiVersion": 7,
     "managerMinGen": 2,
     "managerGenAsset": "assets/ksu_manager_gen2",
-    "managerGenAssetStatus": "todo: 由 W18/集成轮加入（本子代理写权限不含 manager/src/main/assets）",
+    "managerGenAssetStatus": "源码文件位于 manager/src/main/assets/ksu_manager_gen2；最终打包状态以对应产物核验为准",
     "ksuVersionPin": 32650,
     "isPrBuild": 0,
     "expectedSize": 772,

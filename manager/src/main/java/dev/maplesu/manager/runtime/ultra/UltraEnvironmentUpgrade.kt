@@ -7,64 +7,135 @@ import android.content.Context
 import android.os.Looper
 import android.util.Log
 import dev.maplesu.manager.modules.UltraRootKeyStore
+import dev.maplesu.manager.workmode.ModeActivation
 import dev.maplesu.manager.workmode.ModeRuntime
 import dev.maplesu.manager.workmode.WorkMode
 import dev.maplesu.manager.workmode.ui.WorkModeSwitchSession
 import dev.maplesu.manager.workmode.superuser.LiteImplantQuiesceGate
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.CancellationException
 import java.security.MessageDigest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * 「MapleSU_Ultra 工作环境」升级：读事实、执行升级。
  *
  * 升级 = 在运行中的环境上再安装一次（上游参考管理器给出的升级方式也是"重新安装环境"）：
- *  - 走唯一安装入口 [UltraEnvironmentInstaller]，**并且显式声明**
+ *  - SDK 环境走唯一安装入口 [UltraEnvironmentInstaller]，**并且显式声明**
  *    [UltraEnvironmentInstaller.Intent.UpgradeToBundledBuild]：Running 不是跳过安装的理由，
  *    否则「同一个上游版本的新构建」永远提交不下去（5.0.5 修复的正是这个短路）；
- *  - 自白名单与 key 备份照常附带；
+ *  - 安装身份回读与授权同步照常执行；
  *  - **绝不先卸载**：卸载会清空授权列表并删除已安装的模块；
  *  - Boot 模式安装成功后设备会在几秒内自动重启，所以只能由用户确认后触发，从不自动执行；
  *  - 写之前在后台把事实重新核对一遍，过期的卡片不能写设备；
- *  - 每次开机最多提交一次：先落标记；仅 SDK 明确拒绝时撤回，结果不确定时等待重启核对；
+ *  - 旧载体先走现有认证 Root 镜像安装事务，提交前核验本次激活引用、boot 与生命周期；
+ *  - 每次开机最多提交一次：先落标记；明确未提交或已取消时撤回，结果不确定时等待重启核对；
  *  - 安装回执成功还不够：必须回读到「设备上就是随包这一版」才算 SUBMITTED，回读失败或
  *    摘要不符一律 FAILED（失败原因留在 [lastFailureReason]，UI 可以显示）。
  *
- * 显式修复也走相同提交链路；Unknown 另需初始化收据过期或空闲未启动的只读证据。
- * 只在 Ultra 下工作（规范 §2.2：Normal 下不读 Lite）。全部阻塞，必须在后台线程调用。
+ * SDK 环境显式修复走相同提交链路；Unknown 另需初始化收据过期或空闲未启动的只读证据。
+ * 未决模式仅显式动作可用认证 Root 证明旧载体并更新；Normal 下不读 Lite。
+ * 全部阻塞，必须在后台线程调用。
  */
 object UltraEnvironmentUpgrade {
 
     private const val TAG = "MapleSUUltraUpgrade"
     private const val PREFS = "ultra-env-upgrade"
     private const val KEY_SUBMITTED_BOOT = "submittedBootId"
+    private const val KEY_FULL_INSTALL_BOOT = "fullInstallCarrierBoot"
+    private const val KEY_FULL_INSTALL_ENV_BOOT = "fullInstallEnvironmentBoot"
 
     enum class Result { SUBMITTED, FAILED, REFUSED }
 
     private val running = AtomicBoolean(false)
-    private val observationRevision = AtomicLong()
+    internal data class OperationState(val inProgress: Boolean = false, val completedRevision: Long = 0L)
+    private val _operation = MutableStateFlow(OperationState())
+    internal val operationFlow = _operation.asStateFlow()
+    private val installedKernel = UltraInstalledKernelObservation()
+    val installedKernelRevision = installedKernel.revisions
 
     /** Local identity only: no SDK probe, credential migration, root command or writes. */
     fun observationScope(context: Context): String? = runCatching {
         if (ModeRuntime.active != WorkMode.LITE || UltraRootKeyStore.isSuspended(context) ||
             LiteImplantQuiesceGate.isBlocked() || WorkModeSwitchSession.executing) return null
-        val credential = observationIdentity(UltraSdkCredentials.read(context),
-            UltraEnvironmentProbe.currentSnapshot(context).managerOwnerIdentity) ?: return null
+        val owner = UltraEnvironmentProbe.currentSnapshot().managerOwnerIdentity
+        val legacy = if (owner == null) UltraLegacyCredential.read(
+            context.getSharedPreferences("maplesu-ultra", Context.MODE_PRIVATE)) else null
+        val credential = observationIdentity(owner, legacy?.fingerprint) ?: return null
         val boot = UltraEnvironmentAutoSetup.currentBootId() ?: return null
         val submitted = context.ultraPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_SUBMITTED_BOOT, null) == boot || UltraIdleEnvironmentRecovery.submittedThisBoot(context)
+            .all[KEY_SUBMITTED_BOOT] == boot || UltraIdleEnvironmentRecovery.submittedThisBoot(context)
         val identity = listOf(credential, boot, ModeRuntime.activation.toString(), UltraSdkBuild.BUILD_ID,
-            UltraSdkBuild.HELPER_SHA256, UltraSdkBuild.APP_VERSION, submitted.toString(), observationRevision.get().toString())
+            UltraSdkBuild.HELPER_SHA256, UltraSdkBuild.APP_VERSION, submitted.toString(), installedKernel.revision.toString())
             .joinToString(":") { "${it.length}:$it" }
         MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 255) }
     }.getOrNull()
 
-    internal fun observationIdentity(key: String?, owner: UltraRuntimeClient.ManagerOwnerIdentity?): String? =
-        key?.takeIf(String::isNotBlank)?.let { "key:$it" }
-            ?: owner?.let { "owner:${it.fullUid}:${it.epoch}:${it.hostInstance}" }
+    internal fun observationIdentity(owner: UltraRuntimeClient.ManagerOwnerIdentity?, legacyFingerprint: String? = null): String? =
+        owner?.let { "owner:${it.fullUid}:${it.epoch}:${it.hostInstance}" }
+            ?: legacyFingerprint?.let { "legacy:$it" }
 
-    internal fun invalidateObservation() { observationRevision.incrementAndGet() }
+    private class CapturedIdentity(val client: UltraRuntimeClient,
+                                   val owner: UltraRuntimeClient.ManagerOwnerIdentity?,
+                                   val ownerReceipt: NativeReceipt,
+                                   val current: () -> Boolean,
+                                   val confirmed: () -> Boolean)
+
+    /** One identity owns the fact reads and install; a known Owner never falls back to Legacy. */
+    private fun captureIdentity(context: Context, fullInstall: Boolean = false): CapturedIdentity {
+        val marker = UltraSdkCredentials.captureOwnerMarker(context)
+        val knownOwner = UltraEnvironmentProbe.currentSnapshot().managerOwnerIdentity
+        val base = UltraRuntimeClient().scoped(marker)
+        val observed = base.queryManagerOwnerIdentity()
+        val owner = observed.identity
+        val legacy = if (owner == null && knownOwner == null) UltraLegacyCredential.read(context) else null
+        fun current() = marker() &&
+            (ModeRuntime.active == WorkMode.LITE || fullInstall && ModeRuntime.active == null) &&
+            !LiteImplantQuiesceGate.isBlocked() && !WorkModeSwitchSession.executing &&
+            if (owner != null) owner == knownOwner || fullInstall && knownOwner == null
+            else knownOwner == null && legacy?.isCurrent(context) == true
+        val client = (if (legacy == null) base else base.withLegacyCredential(legacy)).scoped(::current)
+        return CapturedIdentity(client, owner, observed.receipt, ::current, {
+            current() && base.queryManagerOwnerIdentity().identity == owner && current()
+        })
+    }
+
+    internal fun invalidateObservation() = installedKernel.invalidate()
+
+    /** Only a visible user check opens the existing authenticated partition reader. */
+    internal fun checkInstalledKernel(context: Context): Boolean {
+        requireBackground()
+        val app = context.applicationContext
+        val activation = ModeRuntime.activation
+        val boot = UltraEnvironmentAutoSetup.currentBootId() ?: return false
+        val revision = installedKernel.revision
+        val ownerCurrent = UltraSdkCredentials.captureOwnerMarker(app)
+        fun current() = revision == installedKernel.revision && ownerCurrent() &&
+            kernelUpdateScopeFailure(activation, ModeRuntime.activation, boot,
+                UltraEnvironmentAutoSetup.currentBootId(),
+                dev.maplesu.manager.runtime.HookRootExecutor.production(app).available(),
+                LiteImplantQuiesceGate.isBlocked(), WorkModeSwitchSession.executing,
+                UltraRootKeyStore.isSuspended(app)) == null
+        if (!current()) return false
+        val carrier = dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.observeInstalled(app)
+        if (carrier == null) {
+            if (current()) installedKernel.discard(revision)
+            return false
+        }
+        if (carrier.bootId != boot) return false
+        return installedKernel.publish(revision, carrier, ::current)
+    }
+
+    /** Installed bytes are separate from a current SDK owner, Root, or module capability. */
+    internal fun installedKernelKnown(context: Context): Boolean = currentInstalledKernel(context) != null
+
+    internal fun installedKernelUpdateRequired(context: Context): Boolean =
+        currentInstalledKernel(context)?.updateRequired == true
+
+    private fun currentInstalledKernel(context: Context): dev.maplesu.manager.installer.InstalledUltraCarrier? =
+        installedKernel.current()?.takeUnless { UltraRootKeyStore.isSuspended(context) }
 
     /** 进程内是否有升级正在执行（界面重建时据此恢复"升级中"）。 */
     val inProgress: Boolean get() = running.get()
@@ -79,31 +150,39 @@ object UltraEnvironmentUpgrade {
     fun readFacts(context: Context, onInstalledVersion: (String?) -> Unit = {}): UltraEnvFacts =
         readObservation(context, onInstalledVersion).first
 
-    private fun readObservation(context: Context, onInstalledVersion: (String?) -> Unit): Pair<UltraEnvFacts, InstalledIdentity?> {
+    private fun readObservation(context: Context, onInstalledVersion: (String?) -> Unit,
+                                captured: CapturedIdentity? = null): Pair<UltraEnvFacts, InstalledIdentity?> {
         requireBackground()
         if (ModeRuntime.active != WorkMode.LITE) return UltraEnvFacts() to null
         val app = context.applicationContext
-        val state = runCatching { UltraEnvironmentProbe.refresh(app, force = false) }
-            .getOrDefault(UltraEnvironmentProbe.State.Unknown)
+        runCatchingCancellable { UltraEnvironmentProbe.refresh(app, force = false) }
+        val binding = captured ?: captureIdentity(app)
         val scope = observationScope(app)
-        val client = UltraSdkCredentials.client(app)
-        val key = UltraSdkCredentials.read(app)
-        val owner = if (key == null) client.queryManagerOwnerIdentity().identity else null
-        val installedVersion = versionOf { client.installedEnvironmentVersion() }
+        val client = binding.client
+        // A concurrent refresh may return the cached snapshot. These facts use this identity's receipt.
+        val stateReceipt = runCatchingCancellable { client.environmentState() }.getOrNull()
+        val state = when (stateReceipt?.takeIf { it.succeeded }?.string("state")) {
+            "Running" -> UltraEnvironmentProbe.State.Running
+            "NotInstalled" -> UltraEnvironmentProbe.State.NotInstalled
+            "Fault" -> UltraEnvironmentProbe.State.Fault
+            else -> UltraEnvironmentProbe.State.Unknown
+        }
+        val installedReceipt = runCatchingCancellable { client.installedEnvironmentVersion() }.getOrNull()
+        val installedVersion = versionOf(installedReceipt)
         onInstalledVersion(installedVersion)
         // 身份回读失败不是致命错误：Unknown 照样进 facts，由策略判「待确认」，不猜。
-        val identity = runCatching { UltraInstalledIdentityProbe.read(app, client) }
+        val identity = runCatchingCancellable { UltraInstalledIdentityProbe.read(app, client) }
             .onFailure { Log.w(TAG, "identity read failed ${it.javaClass.simpleName}") }
             .getOrElse { InstalledIdentity.unknown() }
             .takeIf { it.source == Source.Readback }
-        val bundledVersion = versionOf { client.sdkVersion() }
-        val facts = UltraEnvFacts(
+        val bundledReceipt = runCatchingCancellable { client.sdkVersion() }.getOrNull()
+        val versions = versionFacts(state.name, installedReceipt, bundledReceipt,
+            kernelRootVerified = UltraEnvironmentProbe.isKernelRootVerified(app))
+        val facts = versions.copy(
             running = state == UltraEnvironmentProbe.State.Running,
             // 读不到暂停标记时按"已暂停"处理：宁可不提示，也不在不确定时写环境。
             suspended = runCatching { UltraRootKeyStore.isSuspended(app) }.getOrDefault(true),
             quiescing = LiteImplantQuiesceGate.isBlocked() || WorkModeSwitchSession.executing,
-            installedVersion = installedVersion,
-            bundledVersion = bundledVersion,
             submittedThisBoot = submittedThisBoot(app),
             installedBuildId = identity?.buildId,
             bundledBuildId = UltraInstalledIdentityProbe.bundledBuildId(),
@@ -113,12 +192,10 @@ object UltraEnvironmentUpgrade {
             identityKnown = true,
             installedAppVersion = UltraInstalledIdentityProbe.persistedAppVersion(app),
             bundledAppVersion = UltraSdkBuild.APP_VERSION,
-            readUnknown = state == UltraEnvironmentProbe.State.Unknown || installedVersion == null || bundledVersion == null,
             observationScope = scope,
+            freshKernelInstall = versions.freshKernelInstall && identity?.known != true,
         )
-        val checked = if (scope != null && scope == observationScope(app) &&
-            (key != null || owner != null && owner == UltraEnvironmentProbe.currentSnapshot(app).managerOwnerIdentity &&
-                owner == client.queryManagerOwnerIdentity().identity)) facts
+        val checked = if (scope != null && scope == observationScope(app) && binding.confirmed()) facts
             else facts.copy(quiescing = true, readUnknown = true, observationScope = null)
         return checked to identity
     }
@@ -128,8 +205,99 @@ object UltraEnvironmentUpgrade {
     /** Explicit recovery shares the upgrade marker, preparation and readback. */
     fun repairEnvironment(context: Context): Result = submit(context, repairFault = true)
 
+    /** Explicit full installation is independent of the update card and historical metadata. */
+    fun installBundled(context: Context): Result = submit(context, repairFault = false, fullInstall = true)
+
+    /** Resume only the user's selected operation; a lost reply never replays a submitted install. */
+    internal fun resumeFullInstall(context: Context): Result? {
+        val prefs = context.ultraPreferences(PREFS, Context.MODE_PRIVATE)
+        val boot = UltraEnvironmentAutoSetup.currentBootId() ?: return null
+        val saved = prefs.all
+        if (failedPreparationThisBoot(saved, boot) != null) return null
+        val carrierBoot = saved[KEY_FULL_INSTALL_BOOT]
+        val environmentBoot = saved[KEY_FULL_INSTALL_ENV_BOOT]
+        return when (fullInstallContinuation(carrierBoot, environmentBoot, boot)) {
+            "NONE", "WAIT" -> null
+            "INSTALL" -> if (UltraRuntimeClient().queryManagerOwnerIdentity().identity != null)
+                installBundled(context) else Result.FAILED
+            else -> verifyCompletedFullInstall(context)
+        }
+    }
+
+    /** A known pre-submission error waits for another explicit action, not another startup pass. */
+    internal fun failedPreparationThisBoot(context: Context): String? {
+        val boot = UltraEnvironmentAutoSetup.currentBootId() ?: return null
+        return failedPreparationThisBoot(context.ultraPreferences(PREFS, Context.MODE_PRIVATE).all, boot)
+    }
+
+    internal fun failedPreparationThisBoot(saved: Map<String, *>, boot: String): String? =
+        (saved["lastFailure"] as? String)?.takeIf {
+            saved["lastBoot"] == boot && saved["lastPhase"] == "install" && isPreparationFailure(it)
+        }
+
+    internal fun isPreparationFailure(reason: String): Boolean =
+        reason == "SDK:POLICY_BACKEND_PREPARATION_FAILED" ||
+            reason.startsWith("SDK:POLICY_BACKEND_PREPARATION_FAILED:")
+
+    internal fun fullInstallContinuation(carrierBoot: Any?, environmentBoot: Any?, boot: String): String {
+        val carrier = (carrierBoot as? String)?.takeIf(String::isNotBlank)
+        val environment = (environmentBoot as? String)?.takeIf(String::isNotBlank)
+        return when {
+            environment == boot || carrier == boot -> "WAIT"
+            environment != null -> "VERIFY"
+            carrier != null -> "INSTALL"
+            else -> "NONE"
+        }
+    }
+
+    internal fun fullInstallPendingThisBoot(context: Context): Boolean {
+        val boot = UltraEnvironmentAutoSetup.currentBootId() ?: return false
+        val saved = context.ultraPreferences(PREFS, Context.MODE_PRIVATE).all
+        return listOf(KEY_SUBMITTED_BOOT, KEY_FULL_INSTALL_BOOT, KEY_FULL_INSTALL_ENV_BOOT)
+            .any { saved[it] == boot }
+    }
+
+    /** Post-reboot observation completes a prior submission, without another install/reboot. */
+    private fun verifyCompletedFullInstall(context: Context): Result = runCatchingCancellable {
+        val owner = UltraRuntimeClient().queryManagerOwnerIdentity().identity
+            ?: return Result.FAILED
+        UltraEnvironmentProbe.refresh(context, force = true)
+        val marker = UltraSdkCredentials.captureOwnerMarker(context)
+        val client = UltraSdkCredentials.client(context)
+        fun current() = marker() && client.queryManagerOwnerIdentity().identity == owner
+        val observation = UltraInstalledIdentityProbe.readAndVerify(context, client)
+        if (!observation.verification.verified || !current()) return Result.FAILED
+        val scope = UltraAuthorization.Scope(client, ::current, ::current)
+        val initialized = dev.maplesu.manager.runtime.authorization.SuperuserControl
+            .initializeForInstallationIfAbsent(context, scope)
+        if (!initialized.succeeded || !current()) return Result.FAILED
+        val migrated = dev.maplesu.manager.runtime.authorization.SuperuserControl.migrate(context, scope)
+        if (!migrated.succeeded || !current()) return Result.FAILED
+        if (!UltraSelfWhitelist.onEnvironmentInstalled(context, client, ::current).succeeded || !current())
+            return Result.FAILED
+        val modules = client.moduleList()
+        if (!modules.succeeded || modules.array("modules") == null || !current()) return Result.FAILED
+        if (UltraSuChannel().rootUid() != 0 || !current()) return Result.FAILED
+        if (!UltraInstalledIdentityProbe.persist(context, observation.identity)) return Result.FAILED
+        finishFullInstall(context)
+        recordStatus(context, "verified")
+        Result.SUBMITTED
+    }.getOrElse { error ->
+        recordStatus(context, "verify", "SDK_UPGRADE_PENDING:${error.javaClass.simpleName}")
+        Result.FAILED
+    }
+
+    private fun finishFullInstall(context: Context) {
+        UltraRootKeyStore.clearLegacy(context)
+        check(context.ultraPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .remove(KEY_FULL_INSTALL_BOOT).remove(KEY_FULL_INSTALL_ENV_BOOT).commit()) {
+            "SDK_UPGRADE_CONTINUATION_STORE_FAILED"
+        }
+        UltraEnvironmentProbe.invalidateAvailability()
+    }
+
     @Synchronized
-    private fun submit(context: Context, repairFault: Boolean): Result {
+    private fun submit(context: Context, repairFault: Boolean, fullInstall: Boolean = false): Result {
         try {
             requireBackground()
         } catch (error: IllegalStateException) {
@@ -141,57 +309,89 @@ object UltraEnvironmentUpgrade {
             notePreflightRefusal("preflight", "PREFLIGHT_IN_PROGRESS")
             return Result.REFUSED
         }
+        _operation.value = _operation.value.copy(inProgress = true)
         invalidateObservation()
         val app = context.applicationContext
         var phase = "preflight"
         try {
             recordStatus(app, phase)
-            if (ModeRuntime.active != WorkMode.LITE)
+            val installActivation = ModeRuntime.activation
+            val installMode = (installActivation as? ModeActivation.Active)?.mode
+            if (installMode != null && installMode != WorkMode.LITE)
                 return preflightRefused(app, phase, "PREFLIGHT_MODE_NOT_LITE")
-            if (dev.maplesu.manager.runtime.HookRootExecutor.production(app).available())
+            if (!fullInstall && dev.maplesu.manager.runtime.HookRootExecutor.production(app).available())
                 return preflightRefused(app, phase, "PREFLIGHT_HOOK_ACTIVE")
             if (LiteImplantQuiesceGate.isBlocked())
                 return preflightRefused(app, phase, "PREFLIGHT_QUIESCING")
             if (WorkModeSwitchSession.executing)
                 return preflightRefused(app, phase, "PREFLIGHT_SWITCH_PENDING")
+            if (fullInstall) UltraRootKeyStore.allowEnvironmentInstall(app)
             if (UltraRootKeyStore.isSuspended(app))
                 return preflightRefused(app, phase, "PREFLIGHT_SUSPENDED")
             if (submittedThisBoot(app))
                 return preflightRefused(app, phase, "PREFLIGHT_SUBMITTED_THIS_BOOT")
-            // A newer helper cannot repair a retired executor retained in boot. Check only
-            // this explicit action, before another SDK call can execute through that kernel.
-            if (dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.required(app)) {
-                phase = "kernel"
-                return submitKernelUpdate(app)
-            }
-            val installKey = UltraSdkCredentials.read(app)
             val installBoot = UltraEnvironmentAutoSetup.currentBootId()
                 ?: return preflightRefused(app, phase, "PREFLIGHT_BOOT_UNAVAILABLE")
-            val installActivation = ModeRuntime.activation
-            val client = UltraSdkCredentials.client(app, installKey, installBoot)
-            val installOwner = if (installKey == null) {
-                val observedOwner = client.queryManagerOwnerIdentity()
-                observedOwner.identity ?: return preflightRefused(app, phase,
-                    "PREFLIGHT_OWNER_UNCONFIRMED:${observedOwner.receipt.sdkError}:${observedOwner.receipt.sdkErrorCode}")
-            } else null
+            // A newer helper cannot repair a retired executor retained in boot. Check only
+            // this explicit action, before another SDK call can execute through that kernel.
+            if (fullInstall) {
+                // The installed protocol selects the implementation, never access to installation.
+                // Missing old versions, paths and receipts do not prevent replacing the carrier.
+                if (dev.maplesu.manager.runtime.HookRootExecutor.production(app).available()) {
+                    UltraSdkSession.bootstrap(app, installBoot)
+                    UltraSdkSession.current(app)?.let { UltraSdkSession.ensure(app, it) { true } }
+                }
+                UltraEnvironmentProbe.refresh(app, force = true)
+                if (UltraRuntimeClient().queryManagerOwnerIdentity().identity == null) {
+                    check(app.ultraPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putString(KEY_FULL_INSTALL_BOOT, installBoot).commit()) { "SDK_UPGRADE_CONTINUATION_STORE_FAILED" }
+                    phase = "kernel"
+                    val result = submitKernelUpdate(app, installActivation, installBoot)
+                    if (result != Result.SUBMITTED && !submittedThisBoot(app))
+                        app.ultraPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_FULL_INSTALL_BOOT).commit()
+                    return result
+                }
+            }
+            if (!fullInstall && installMode == null) {
+                val refusal = unresolvedKernelPreflight(installMode, carrier = {
+                    val observed = dev.maplesu.manager.installer.InstallerServiceClient.observeBootChain(app)
+                    dev.maplesu.manager.installer.InstallerServiceClient.installedCarrierPartition(app, observed)
+                }, required = {
+                    dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.required(app)
+                })
+                if (refusal != null) return preflightRefused(app, phase, refusal)
+                phase = "kernel"
+                return submitKernelUpdate(app, installActivation, installBoot)
+            }
+            if (!fullInstall && dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.required(app)) {
+                phase = "kernel"
+                return submitKernelUpdate(app, installActivation, installBoot)
+            }
+            val binding = captureIdentity(app, fullInstall = fullInstall)
+            val client = binding.client
+            val installOwner = binding.owner
+            if (!binding.current()) return preflightRefused(app, phase,
+                "PREFLIGHT_OWNER_UNCONFIRMED:${binding.ownerReceipt.sdkError}:${binding.ownerReceipt.sdkErrorCode}")
             UltraInstalledIdentityProbe.invalidate()
             // Available（同版本新构建）与 Unverified（身份读不到，重装写身份）都允许提交；
             // quiescing / 暂停 / 未运行 / 管理器降级 一律拒绝，不产生任何写调用。
-            if (repairFault) {
+            if (!fullInstall && repairFault) {
                 val state = UltraEnvironmentProbe.refresh(app, force = true)
-                if (state != UltraEnvironmentProbe.State.Fault && state != UltraEnvironmentProbe.State.Unknown) {
+                if (state != UltraEnvironmentProbe.State.Fault && state != UltraEnvironmentProbe.State.Unknown &&
+                    state != UltraEnvironmentProbe.State.NotInstalled) {
                     recordStatus(app, phase, "REPAIR_STATE_${state.name}")
                     return Result.REFUSED
                 }
-                val (facts, identity) = readObservation(app, {})
-                // Version/identity reads already used the captured credential. A diagnostic
+                val (facts, identity) = readObservation(app, {}, binding)
+                // Version/identity reads already used the captured installation identity. A diagnostic
                 // kernel EXEC test is not an installation prerequisite; the installer owns
                 // the actual operation and returns its failure without changing the state.
                 val completedBoot = state == UltraEnvironmentProbe.State.Unknown &&
                     completedBootRepairEvidence(app, client)
                 if (!faultRepairAllowed(state.name, facts, completedBoot,
-                        identity, UltraInstalledIdentityProbe.installedHelperPath(installKey)
-                            ?: identity?.helperPath?.takeIf { installOwner != null }, installBoot)) {
+                        identity, UltraInstalledIdentityProbe.installedHelperPath()
+                            ?: identity?.helperPath?.takeIf { installOwner != null }, installBoot,
+                        kernelRootVerified = UltraEnvironmentProbe.isKernelRootVerified(app))) {
                     val reason = "REPAIR_FACTS_STATE_${state.name}:running=${facts.running}" +
                         ";suspended=${facts.suspended};quiescing=${facts.quiescing}" +
                         ";submitted=${facts.submittedThisBoot};completedBoot=$completedBoot" +
@@ -202,14 +402,13 @@ object UltraEnvironmentUpgrade {
                     Log.w(TAG, reason)
                     return Result.REFUSED
                 }
-            } else if (!upgradeAllowed(UltraEnvUpgradePolicy.decide(readFacts(app)))) {
+            } else if (!fullInstall && !upgradeAllowed(UltraEnvUpgradePolicy.decide(readObservation(app, {}, binding).first))) {
                 return Result.REFUSED
             }
             // Fact reads can take time; do not submit if a switch/pause started meanwhile.
-            if (ModeRuntime.active != WorkMode.LITE || ModeRuntime.activation != installActivation ||
-                LiteImplantQuiesceGate.isBlocked() || WorkModeSwitchSession.executing || UltraRootKeyStore.isSuspended(app) ||
-                UltraSdkCredentials.read(app) != installKey || UltraEnvironmentAutoSetup.currentBootId() != installBoot ||
-                (installOwner != null && client.queryManagerOwnerIdentity().identity != installOwner)) {
+            if ((ModeRuntime.active != WorkMode.LITE && !(fullInstall && ModeRuntime.active == null)) ||
+                ModeRuntime.activation !== installActivation || LiteImplantQuiesceGate.isBlocked() || WorkModeSwitchSession.executing || UltraRootKeyStore.isSuspended(app) ||
+                UltraEnvironmentAutoSetup.currentBootId() != installBoot || !binding.confirmed()) {
                 if (repairFault) recordStatus(app, phase, "REPAIR_SCOPE_CHANGED")
                 return Result.REFUSED
             }
@@ -218,6 +417,9 @@ object UltraEnvironmentUpgrade {
             // 标记先于安装落盘：安装途中进程被杀，本次开机也不会再提交第二次。
             if (!prefs.edit().putString(KEY_SUBMITTED_BOOT, bootId).commit())
                 return preflightRefused(app, phase, "PREFLIGHT_MARKER_COMMIT_FAILED")
+            if (fullInstall) check(prefs.edit().putString(KEY_FULL_INSTALL_ENV_BOOT, bootId).commit()) {
+                "SDK_UPGRADE_CONTINUATION_STORE_FAILED"
+            }
             phase = "install"
             recordStatus(app, phase)
             val outcome = submitMarked(install = {
@@ -227,7 +429,11 @@ object UltraEnvironmentUpgrade {
                     // This user-confirmed action promises activation, not a file-only refresh.
                     intent = UltraEnvironmentInstaller.Intent.UpgradeToBundledBuild,
                 )
-            }, clear = { prefs.edit().remove(KEY_SUBMITTED_BOOT).commit() })
+            }, clear = {
+                val editor = prefs.edit().remove(KEY_SUBMITTED_BOOT)
+                if (fullInstall) editor.remove(KEY_FULL_INSTALL_ENV_BOOT)
+                editor.commit()
+            })
             if (resultOf(outcome) != Result.SUBMITTED) {
                 phase = if (outcome?.ok == true) "verify" else "install"
                 val reason = diagnosticReasonOf(outcome)
@@ -235,17 +441,21 @@ object UltraEnvironmentUpgrade {
                 Log.w(TAG, "upgrade failed phase=$phase reason=$reason")
                 return Result.FAILED
             }
+            // Retire the local legacy secret only after the new installation and grants work.
+            if (fullInstall) finishFullInstall(app)
             // Activation and uncertain writes retain the marker until a real new boot.
             recordStatus(app, "verified")
             Log.i(TAG, "upgrade submitted build=${outcome?.buildId}")
             return Result.SUBMITTED
         } catch (error: Exception) {
-            if (error is InterruptedException) Thread.currentThread().interrupt()
+            rethrowCancellation(error)
             recordStatus(app, phase, "EXCEPTION:" + generateSequence(error as Throwable) { it.cause }
                 .take(4).joinToString(" <- ") { it.toString() })
             return Result.FAILED
         } finally {
             running.set(false)
+            // The revision survives StateFlow conflation of a short true/false operation.
+            _operation.value = OperationState(completedRevision = _operation.value.completedRevision + 1)
         }
     }
 
@@ -266,34 +476,71 @@ object UltraEnvironmentUpgrade {
         runCatching { Log.w(TAG, "upgrade refused phase=$phase reason=$reason") }
     }
 
-    private fun submitKernelUpdate(context: Context): Result {
-        if (ModeRuntime.active != WorkMode.LITE)
-            return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_MODE_NOT_LITE")
-        if (LiteImplantQuiesceGate.isBlocked())
-            return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_QUIESCING")
-        if (WorkModeSwitchSession.executing)
-            return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_SWITCH_PENDING")
-        if (UltraRootKeyStore.isSuspended(context))
-            return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_SUSPENDED")
-        val bootId = UltraEnvironmentAutoSetup.currentBootId()
-            ?: return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_BOOT_UNAVAILABLE")
+    /** Root/read failures propagate; an unproven carrier is never a fresh-install fallback. */
+    internal fun unresolvedKernelPreflight(mode: WorkMode?, carrier: () -> String?, required: () -> Boolean): String? {
+        if (mode != null) return "PREFLIGHT_MODE_NOT_UNRESOLVED"
+        if (carrier() == null) return "PREFLIGHT_ULTRA_CARRIER_UNPROVEN"
+        if (!required()) return "PREFLIGHT_KERNEL_CURRENT_OWNER_UNCONFIRMED"
+        return null
+    }
+
+    internal fun kernelUpdateScopeFailure(expectedActivation: ModeActivation, activation: ModeActivation,
+                                         expectedBoot: String, boot: String?, hookActive: Boolean,
+                                         quiescing: Boolean, switching: Boolean, suspended: Boolean): String? = when {
+        activation !== expectedActivation -> "KERNEL_PREFLIGHT_ACTIVATION_CHANGED"
+        (activation as? ModeActivation.Active)?.mode?.let { it != WorkMode.LITE } == true -> "KERNEL_PREFLIGHT_MODE_NOT_LITE"
+        boot == null -> "KERNEL_PREFLIGHT_BOOT_UNAVAILABLE"
+        boot != expectedBoot -> "KERNEL_PREFLIGHT_BOOT_CHANGED"
+        hookActive -> "KERNEL_PREFLIGHT_HOOK_ACTIVE"
+        quiescing -> "KERNEL_PREFLIGHT_QUIESCING"
+        switching -> "KERNEL_PREFLIGHT_SWITCH_PENDING"
+        suspended -> "KERNEL_PREFLIGHT_SUSPENDED"
+        else -> null
+    }
+
+    private fun submitKernelUpdate(context: Context, activation: ModeActivation, bootId: String): Result {
+        fun scopeFailure(): String? = kernelUpdateScopeFailure(activation, ModeRuntime.activation,
+            bootId, UltraEnvironmentAutoSetup.currentBootId(),
+            dev.maplesu.manager.runtime.HookRootExecutor.production(context).available(),
+            LiteImplantQuiesceGate.isBlocked(), WorkModeSwitchSession.executing, UltraRootKeyStore.isSuspended(context))
+        scopeFailure()?.let { return preflightRefused(context, "kernel", it) }
+        if (submittedThisBoot(context))
+            return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_SUBMITTED_THIS_BOOT")
         val prefs = context.ultraPreferences(PREFS, Context.MODE_PRIVATE)
         if (!prefs.edit().putString(KEY_SUBMITTED_BOOT, bootId).commit())
             return preflightRefused(context, "kernel", "KERNEL_PREFLIGHT_MARKER_COMMIT_FAILED")
         val taskId = java.util.UUID.randomUUID().toString()
+        var selectedTask = taskId
         recordStatus(context, "kernel")
-        val result = com.maplesu.core.ui.util.installUltraKernelUpdate(taskId)
+        var scopeRefusal: String? = null
+        val result = try {
+            com.maplesu.core.ui.util.installUltraKernelUpdate(taskId, onTaskSelected = { selectedTask = it }, verifyScope = {
+                scopeFailure()?.let { reason ->
+                    scopeRefusal = reason
+                    error(reason)
+                }
+            })
+        } catch (error: Exception) {
+            val refusal = scopeRefusal ?: throw error
+            prefs.edit().remove(KEY_SUBMITTED_BOOT).commit()
+            return preflightRefused(context, "kernel", refusal)
+        }
         if (result.code != 0 || result.outcome != com.maplesu.core.ui.util.FlashOutcome.WRITTEN) {
             if (result.outcome != com.maplesu.core.ui.util.FlashOutcome.RECOVERY_REQUIRED &&
                 result.outcome != com.maplesu.core.ui.util.FlashOutcome.WRITTEN) {
                 prefs.edit().remove(KEY_SUBMITTED_BOOT).commit()
             }
-            recordStatus(context, "kernel", result.err.ifBlank { "ULTRA_KERNEL_UPGRADE_FAILED" })
+            if (scopeRefusal != null && result.outcome != com.maplesu.core.ui.util.FlashOutcome.RECOVERY_REQUIRED &&
+                result.outcome != com.maplesu.core.ui.util.FlashOutcome.WRITTEN)
+                return preflightRefused(context, "kernel", requireNotNull(scopeRefusal))
+            val reason = listOfNotNull(scopeRefusal, result.err.ifBlank { "ULTRA_KERNEL_UPGRADE_FAILED" })
+                .joinToString(":")
+            recordStatus(context, "kernel", reason)
             return Result.FAILED
         }
         recordStatus(context, "kernel_verified")
         val rebootRequested = runCatching {
-            dev.maplesu.manager.installer.InstallerServiceClient.rebootAfterInstallation(context, taskId)
+            dev.maplesu.manager.installer.InstallerServiceClient.rebootAfterInstallation(context, selectedTask)
         }.getOrDefault(false)
         if (!rebootRequested) {
             recordStatus(context, "kernel_awaiting_reboot")
@@ -303,14 +550,25 @@ object UltraEnvironmentUpgrade {
 
     internal fun faultRepairAllowed(state: String?, facts: UltraEnvFacts,
                                     completedBoot: Boolean = false, identity: InstalledIdentity? = null,
-                                    expectedHelperPath: String? = null, expectedBootId: String? = null): Boolean {
-        if (state != "Fault" && !(state == "Unknown" && completedBoot &&
+                                    expectedHelperPath: String? = null, expectedBootId: String? = null,
+                                    kernelRootVerified: Boolean = false): Boolean {
+        // A fresh device whose boot already carries the Ultra kernel proves the channel is live
+        // even though no helper has completed a boot yet: repair is the only way to install that
+        // helper, so refusing it here would be a deadlock. The kernel proof replaces the
+        // completed-boot receipt in exactly that case, and every later fact check still applies.
+        if (state != "Fault" && !((state == "Unknown" || state == "NotInstalled") && kernelRootVerified) &&
+            !(state == "Unknown" && completedBoot &&
                 UltraInstalledIdentityProbe.normalizeSha(facts.installedHelperSha256) != null)) return false
         if (facts.running || facts.suspended ||
             facts.quiescing || facts.submittedThisBoot) return false
         val bundled = EnvVersion.parse(facts.bundledVersion) ?: return false
         val installed = EnvVersion.parse(facts.installedVersion)
-        if (installed == null) {
+        val freshKernelInstall = (state == "Unknown" || state == "NotInstalled") && kernelRootVerified &&
+            facts.freshKernelInstall && !facts.readUnknown &&
+            facts.installedVersion == null && facts.installedHelperSha256 == null && identity?.known != true &&
+            UltraInstalledIdentityProbe.normalizeSha(facts.bundledHelperSha256) != null
+        if (state == "NotInstalled" && !freshKernelInstall) return false
+        if (installed == null && !freshKernelInstall) {
             val observed = UltraInstalledIdentityProbe.normalizeSha(facts.installedHelperSha256) ?: return false
             val expected = UltraInstalledIdentityProbe.normalizeSha(facts.bundledHelperSha256) ?: return false
             if (observed != expected && (identity == null || identity.source != Source.Readback ||
@@ -318,7 +576,7 @@ object UltraEnvironmentUpgrade {
                     identity.helperPath != expectedHelperPath || identity.bootId != expectedBootId ||
                     identity.helperSize?.let { it > 0L } != true ||
                     UltraInstalledIdentityProbe.normalizeSha(identity.helperSha256) != observed)) return false
-        } else if (installed > bundled) return false
+        } else if (installed != null && installed > bundled) return false
         val installedApp = EnvVersion.parse(facts.installedAppVersion)
         val bundledApp = EnvVersion.parse(facts.bundledAppVersion)
         if (facts.installedAppVersion != null && installedApp == null ||
@@ -328,7 +586,7 @@ object UltraEnvironmentUpgrade {
 
     private fun completedBootRepairEvidence(context: Context, client: UltraRuntimeClient): Boolean {
         val bootId = UltraEnvironmentAutoSetup.currentBootId() ?: return false
-        val helper = UltraInstalledIdentityProbe.installedHelperPath(UltraSdkCredentials.read(context))
+        val helper = UltraInstalledIdentityProbe.installedHelperPath()
             ?: UltraInstalledIdentityProbe.read(context, client, force = true)
                 .takeIf { it.source == Source.Readback && it.bootId == bootId }?.helperPath
             ?: return false
@@ -391,14 +649,24 @@ object UltraEnvironmentUpgrade {
 
     /** Survives process death, and is included in bugreports even when root is down. */
     fun persistedFailure(context: Context): String? =
-        context.ultraPreferences(PREFS, Context.MODE_PRIVATE).getString("lastFailure", null)
+        context.ultraPreferences(PREFS, Context.MODE_PRIVATE).all["lastFailure"] as? String
+
+    internal fun recordPreparationReceipt(context: Context, diagnostic: String) {
+        context.ultraPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("lastPreparationReceipt", diagnostic).commit()
+    }
+
+    internal fun recordPreparationFailure(context: Context, outcome: UltraEnvironmentInstaller.Outcome) {
+        recordStatus(context, "install", diagnosticReasonOf(outcome))
+    }
 
     fun diagnostics(context: Context): String {
-        val prefs = context.ultraPreferences(PREFS, Context.MODE_PRIVATE)
-        return "phase=${prefs.getString("lastPhase", "none")}\n" +
-            "failure=${prefs.getString("lastFailure", "")}\n" +
-            "build=${prefs.getString("lastBuild", "")}\n" +
-            "boot=${prefs.getString("lastBoot", "")}\n"
+        val saved = context.ultraPreferences(PREFS, Context.MODE_PRIVATE).all
+        return "phase=${saved["lastPhase"] as? String ?: "none"}\n" +
+            "failure=${saved["lastFailure"] as? String ?: ""}\n" +
+            "preparationReceipt=${saved["lastPreparationReceipt"] as? String ?: ""}\n" +
+            "build=${saved["lastBuild"] as? String ?: ""}\n" +
+            "boot=${saved["lastBoot"] as? String ?: ""}\n"
     }
 
     private fun recordStatus(context: Context, phase: String, reason: String? = null) {
@@ -422,8 +690,11 @@ object UltraEnvironmentUpgrade {
                               clear: () -> Unit): UltraEnvironmentInstaller.Outcome? {
         val outcome = try {
             install()
+        } catch (cancelled: UltraInstallPreparationCancelled) {
+            clear()
+            throw cancelled.cancellation
         } catch (error: Exception) {
-            if (error is InterruptedException) Thread.currentThread().interrupt()
+            rethrowCancellation(error)
             UltraEnvironmentInstaller.Outcome(false, "EXCEPTION", reason = UltraSdkLogging.redact(error.toString()),
                 submissionUnknown = true)
         }
@@ -471,7 +742,7 @@ object UltraEnvironmentUpgrade {
     private fun submittedThisBoot(context: Context): Boolean {
         if (UltraIdleEnvironmentRecovery.submittedThisBoot(context)) return true
         val prefs = context.ultraPreferences(PREFS, Context.MODE_PRIVATE)
-        val marker = prefs.getString(KEY_SUBMITTED_BOOT, null) ?: return false
+        val marker = prefs.all[KEY_SUBMITTED_BOOT] as? String ?: return false
         val bootId = UltraEnvironmentAutoSetup.currentBootId() ?: return false
         if (marker == bootId) return true
         // 已经重启过：标记作废，回到按版本判断。
@@ -479,12 +750,38 @@ object UltraEnvironmentUpgrade {
         return false
     }
 
-    private inline fun versionOf(read: () -> NativeReceipt): String? =
-        runCatching(read).getOrNull()
-            ?.takeIf { it.succeeded }
+    /** Only the SDK's explicit absence result distinguishes a fresh helper from a failed version read. */
+    internal fun versionFacts(state: String, installed: NativeReceipt?, bundled: NativeReceipt?,
+                              kernelRootVerified: Boolean = false): UltraEnvFacts {
+        val installedVersion = versionOf(installed)
+        val bundledVersion = versionOf(bundled)
+        val helperAbsent = installed?.operation == "get_installed_maplesu_environment_version" &&
+            installed.schemaVersion == 1 && installed.bridgeVersion == 1 &&
+            installed.backend == UltraRuntimeClient.BACKEND && !installed.ok &&
+            installed.sdkError == "ERR_MAPLESU_ENV_UNPREPARED" && installed.sdkErrorCode == -19916
+        val freshAbsence = (state == "Unknown" || state == "NotInstalled") && helperAbsent
+        return UltraEnvFacts(installedVersion = installedVersion, bundledVersion = bundledVersion,
+            readUnknown = state == "Unknown" && !freshAbsence ||
+                installedVersion == null && !freshAbsence || bundledVersion == null,
+            freshKernelInstall = freshAbsence && kernelRootVerified)
+    }
+
+    private fun versionOf(receipt: NativeReceipt?): String? =
+        receipt?.takeIf { it.succeeded }
             ?.string("version")
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): kotlin.Result<T> =
+        runCatching(block).onFailure { rethrowCancellation(it) }
+
+    private fun rethrowCancellation(error: Throwable) {
+        if (error is CancellationException) throw error
+        if (error is InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw error
+        }
+    }
 
     private fun requireBackground() {
         check(Looper.myLooper() != Looper.getMainLooper()) { "ULTRA_UPGRADE_BACKGROUND_THREAD_REQUIRED" }

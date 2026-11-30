@@ -410,13 +410,24 @@ class InstallerPartitionService : RootService() {
             }
         }
 
-        override fun refreshUltraAuthorization(rootKey: String): String = callerVerifier.withCallingManager {
-            check(dev.maplesu.manager.runtime.ultra.UltraRecoveryKey.isValidKeyFormat(rootKey))
-            val fingerprint = java.security.MessageDigest.getInstance("SHA-256")
-                .digest(rootKey.toByteArray(Charsets.US_ASCII)).joinToString("") { "%02x".format(it.toInt() and 255) }
-            authorizationRestore.ensure(dev.maplesu.manager.runtime.ultra.UltraEnvironmentAutoSetup.currentBootId(), fingerprint) {
-                if (File(dev.maplesu.manager.runtime.ultra.UltraIdentityBroker.DISABLED).exists()) return@ensure "SUSPENDED"
-                val receipt = dev.maplesu.manager.runtime.ultra.UltraRuntimeClient { rootKey }.refreshSuAuthList()
+        override fun refreshUltraAuthorization(): String = callerVerifier.withCallingManager {
+            fun suspended(): Boolean = try {
+                dev.maplesu.manager.runtime.ultra.UltraEnvironmentRemoval.isSuspended(this@InstallerPartitionService)
+            } catch (error: Exception) {
+                authorizationRestore.invalidate()
+                throw IllegalStateException("ULTRA_REMOVAL_STATE_READ_FAILED", error)
+            }
+            if (suspended()) {
+                authorizationRestore.invalidate()
+                return@withCallingManager "SUSPENDED"
+            }
+            val client = dev.maplesu.manager.runtime.ultra.UltraRuntimeClient()
+            val owner = client.queryManagerOwnerIdentity().identity
+                ?: return@withCallingManager "IDENTITY_PENDING"
+            val identity = "${owner.fullUid}:${owner.epoch}:${owner.hostInstance}"
+            authorizationRestore.ensure(dev.maplesu.manager.runtime.ultra.UltraEnvironmentAutoSetup.currentBootId(), identity,
+                ::suspended) {
+                val receipt = client.refreshSuAuthList()
                 if (receipt.succeeded) "OK" else receipt.sdkError.takeUnless { it == "OK" } ?: "INVALID_RECEIPT"
             }
         }
@@ -434,11 +445,8 @@ class InstallerPartitionService : RootService() {
         if (modeRootBridgeState.isInitialized()) modeRootBridgeState.value.withInstallLock(taskId, action) else action()
 
     /**
-     * Partition writes are refused when this service was started by a jailbreak transient, and
-     * only then: every other origin may write. The refusal happens here, before any file is opened
-     * for writing, so it also covers a direct binder call that never went through the UI. The
-     * in-service kernel proof is no longer consulted on this path (it selects the root channel
-     * only), so an absent proof cannot block a user-initiated flash.
+     * Authenticate the current Manager and actual root service before entering the transaction.
+     * Ancestor command names do not establish or revoke the caller's installation authority.
      */
     private fun writeOperation(action: () -> Bundle): Bundle = callerVerifier.withCallingManager {
         InstallerModeGate.refusal()?.let { throw IllegalStateException(it) }
@@ -459,8 +467,8 @@ class InstallerPartitionService : RootService() {
 
     /**
      * Mode-switch write entry. Order stays fixed by 02-switch-contract §5.4: gate first (never
-     * write an FD before the gate), then in-process exclusion; install.lock is taken by the
-     * transaction. The gate itself now refuses only a jailbreak origin.
+     * write an FD before the root check), then in-process exclusion; install.lock is taken by the
+     * transaction. The same Manager/root identity applies to every available transport.
      */
     private fun modeSwitchWrite(switchId: String, action: () -> Bundle): Bundle =
         callerVerifier.withCallingManager {

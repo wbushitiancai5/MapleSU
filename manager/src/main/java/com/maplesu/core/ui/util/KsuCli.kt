@@ -192,6 +192,8 @@ data class FlashResult(
     val imagesRequired: SwitchOutcome.ImagesRequired? = null,
     /** Module receipts remain authoritative when an answer is pending, regardless of legacy [code]. */
     val moduleOutcome: dev.maplesu.manager.runtime.ultra.UltraOutcome? = null,
+    /** False only when this installation has not called prepare; null retains unknown/other paths. */
+    val installationSubmitted: Boolean? = null,
 ) {
     constructor(result: Shell.Result, showReboot: Boolean) : this(result.code, result.err.joinToString("\n"), showReboot)
     constructor(result: Shell.Result) : this(result, result.isSuccess)
@@ -272,12 +274,8 @@ object KsuCli {
      * 所以占位 shell 同样不会被缓存。
      */
     private fun obtain(globalMnt: Boolean): Shell {
-        // 🛑 Ultra 环境：不建任何 root shell。`MapleSuCommandExecutor` 启动的
-        // `libmaplesu_runtime.so` 在 MapleSU Ultra 内核上会触发系统重启（2026-10-29 实测：
-        // 设置页「配对 key」= `MapleSuCredentialStore.pair` → openShell → 系统重启）。
-        // 这里返回占位 shell：所有 `KsuCli` 命令（launchApp / forceStop / 诊断…）只会
-        // 失败返回，不抛异常、不起进程；既有的"未授权"分支也就自然成立。
-        // 判据是 [dev.maplesu.manager.runtime.ultra.UltraEnvironmentProbe] 的缓存，不做 JNI。
+        // Ultra 的执行由免 Key SDK 路由负责；KsuCli 仅返回占位 shell。
+        // 这里读取 UltraEnvironmentProbe 缓存，不发 JNI 请求或启动探测进程。
         if (runCatching { dev.maplesu.manager.runtime.ultra.UltraEnvironmentProbe.usesUltraBackend(ksuApp) }
                 .getOrDefault(false)) {
             return DeadShell
@@ -885,6 +883,9 @@ fun installBoot(
     ultraInitBootArtifact: dev.maplesu.image.UltraInitBootProducer.Artifact? = null,
     forceRepatch: Boolean = false,
     pairedBootSnapshot: android.os.Bundle? = null,
+    pairedBootUri: Uri? = null,
+    pairedSourceSha256: String? = null,
+    pairedBootSha256: String? = null,
 ): FlashResult {
     // ══════════════════════════════════════════════════════════════════════
     // 目标工作模式分派（D-新）。**唯一**分派点是纯函数
@@ -906,48 +907,46 @@ fun installBoot(
         ksuApp.contentResolver.openInputStream(uri)?.use(
             dev.maplesu.manager.installer.InstallPartitionPolicy::imagePartition)
     }.getOrNull() }
-    val discoveredTarget = if (bootUri == null &&
-        (partition.isNullOrBlank() || requestedTarget == InstallTargetMode.ULTRA)) {
+    // Explicit targets reach the transaction without a separate discovery/root-token session.
+    val discoveredTarget = if (bootUri == null && partition.isNullOrBlank() &&
+        requestedTarget == InstallTargetMode.NORMAL) {
         dev.maplesu.manager.installer.StockInstallPreflight.discoverTarget(ksuApp, requestedTarget)
     } else null
     val availablePartitions = discoveredTarget?.availablePartitions
-    val observedChain = if (discoveredTarget != null && requestedTarget == InstallTargetMode.ULTRA) {
-        InstallerServiceClient.observeBootChain(ksuApp).also { observed ->
-            check(discoveredTarget.slotSuffix == observed.slotSuffix &&
-                discoveredTarget.availablePartitions.all { it in observed.partitions }) {
-                "INSTALLER_DEVICE_CHANGED"
-            }
-        }
-    } else null
-    val installedCarrier = observedChain?.let {
-        InstallerServiceClient.installedCarrierPartition(ksuApp, it)
-    }
-    val artifactCandidate = if (observedChain != null && installedCarrier == null &&
-        "init_boot" in availablePartitions.orEmpty()) {
-        val boot = observedChain.partitions["boot"] ?: error("ULTRA_INIT_PAIRED_BOOT_REQUIRED")
-        val paired = InstallerServiceClient.capturePairedBoot(ksuApp, observedChain,
-            File(ksuApp.filesDir, "ultra-init-paired-${boot.sha256}.img"))
-        val template = ultraInitBootArtifact
-        if (template != null) dev.maplesu.manager.ultrakernel.UltraInitBootTargetResolver.resolve(template, paired,
-            dev.maplesu.manager.ultrakernel.UltraKernelContextAssets(ksuApp))
-        else dev.maplesu.manager.ultrakernel.UltraKernelFlow.initBootArtifact(ksuApp, paired)
-    } else null
-    val automaticArtifact = artifactCandidate?.also { artifact ->
-        val boot = observedChain?.partitions?.get("boot") ?: error("ULTRA_INIT_PAIRED_BOOT_REQUIRED")
-        check(artifact.targetBoot.isFile && artifact.targetBoot.length() == boot.size &&
-            artifact.targetBootSha256.equals(boot.sha256, ignoreCase = true) &&
-            dev.maplesu.manager.workmode.Hashes.sha256(artifact.targetBoot)
-                .equals(artifact.targetBootSha256, ignoreCase = true)) { "ULTRA_INIT_PAIRED_BOOT_CHANGED" }
-    }
     val partitionResolution = dev.maplesu.manager.installer.InstallPartitionPolicy.resolve(
-        requestedTarget, imageCarrier?.wire ?: partition?.takeIf(String::isNotBlank) ?: installedCarrier
-            ?: automaticArtifact?.let { "init_boot" }, availablePartitions,
+        requestedTarget, imageCarrier?.wire ?: partition?.takeIf(String::isNotBlank),
+        availablePartitions,
         dev.maplesu.manager.workmode.switch.ModeSwitchKmi.parse(release))
     val resolvedPartition = (partitionResolution as? dev.maplesu.manager.installer.InstallPartitionResolution.Ready)
         ?.partition?.wire ?: imageCarrier?.wire ?: partition
+    // This is an optional shortcut, never an installation precondition. Read the protected
+    // receipt first; only a same-target completed install needs a live digest observation.
+    val installedCarrier = if (bootUri == null && requestedTarget == InstallTargetMode.ULTRA &&
+        ModeRuntime.active == dev.maplesu.manager.workmode.WorkMode.LITE && !forceRepatch) {
+        try {
+            InstallerServiceClient.withService(ksuApp, persistent = true, rootTarget = requestedTarget) { service ->
+                val receipt = service.getBootInstall("")
+                if (receipt.getString("targetMode") != "LITE" || receipt.getString("operation") != "INSTALL" ||
+                    receipt.getString("partition") != resolvedPartition || receipt.getBoolean("operationActive") ||
+                    receipt.getString("state") !in setOf("REBOOT_REQUIRED", "REBOOT_REQUESTED", "BOOT_IMAGE_VERIFIED", "VERIFIED", "BOOT_VERIFIED")) null
+                else {
+                    val observed = InstallerServiceClient.decodeSnapshot(service.observeBootChain())
+                    resolvedPartition?.takeIf {
+                        val current = observed.partitions[it]
+                        current != null && receipt.getString("slotSuffix") == observed.slotSuffix &&
+                            receipt.getString("partitionSha256") == current.sha256
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            dev.maplesu.manager.installer.rethrowInstallerCancellation(error)
+            Log.w(TAG, "Optional environment carrier verification failed; preparing installation", error)
+            null
+        }
+    } else null
     val changesUltraCarrier = requestedTarget == InstallTargetMode.ULTRA &&
-        source == InstallSourceKind.CURRENT_PARTITION && installedCarrier != null &&
-        resolvedPartition != null && installedCarrier != resolvedPartition
+        source == InstallSourceKind.CURRENT_PARTITION && resolvedPartition != null &&
+        installedCarrier != resolvedPartition
     var directRequest = UltraDirectInstallRequest(
         activeMode = ModeRuntime.active, target = requestedTarget, source = source, partition = resolvedPartition,
         signing = lenovoSigning.enabled,
@@ -961,7 +960,6 @@ fun installBoot(
         directRequest = directRequest.copy(defaultKernel = variantId == "generated" ||
             variantId == dev.maplesu.manager.ultrakernel.UltraKernelSpecGenerator().recipeId)
     }
-    var kernelCredentialToPreserve: dev.maplesu.manager.ultrakernel.UltraKernelCredential? = null
     // Run before any native PRE, original-image recovery, or boot candidate generation.
     val environmentResult = UltraDirectInstallPolicy.dispatch<FlashResult?>(
         directRequest,
@@ -976,12 +974,6 @@ fun installBoot(
             UltraDirectEnvironmentUpgrade.unavailable(ksuApp, installationTaskId, decision)
         },
         patchBoot = { null },
-        requiresKernelUpdate = {
-            dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.required(ksuApp).also { required ->
-                if (required) kernelCredentialToPreserve = dev.maplesu.manager.modules.UltraRootKeyStore.read(ksuApp)
-                    ?.let(dev.maplesu.manager.ultrakernel.UltraKernelCredential::of)
-            }
-        },
     )
     if (environmentResult != null) return environmentResult
     // 只有"安装页显式选了目标"或 Normal 路径才播报目标行：旧调用点（无 targetMode）的
@@ -1058,7 +1050,7 @@ fun installBoot(
         }
     }
 
-    if (ota || lkm !is LkmSelection.KmiNone ||
+    if (ota || lkm !is LkmSelection.KmiNone && !(resolvedPartition == "init_boot" && lkm is LkmSelection.KmiString) ||
         allowShell || enableAdb || forceBackup || blockModules.isNotBlank()) {
         Log.w(TAG, "MAPLESU_INSTALL_REQUEST_UNSUPPORTED")
         val message = ksuApp.getString(R.string.install_image_required)
@@ -1070,32 +1062,87 @@ fun installBoot(
     // ══════════════════════════════════════════════════════════════════════
     return installStockTarget(
         requestedTarget, requireNotNull(resolvedPartition), bootUri, installationTaskId,
-        restoreOriginalImage || changesUltraCarrier,
+        restoreOriginalImage,
         originalManagerPackage, existingRootConflictAccepted, variantId, null, null,
         onStdout, onStderr, onStage, selectedImageOnly = !downloaded,
         lenovoSigning = lenovoSigning,
         vivoInputs = vivoInputs,
-        preservedCredential = kernelCredentialToPreserve,
-        initBootArtifact = ultraInitBootArtifact ?: automaticArtifact,
+        initBootArtifact = ultraInitBootArtifact,
+        initBootKmi = (lkm as? LkmSelection.KmiString)?.value,
         pairedBootSnapshot = pairedBootSnapshot,
+        pairedBootUri = pairedBootUri,
+        pairedSourceSha256 = pairedSourceSha256,
+        pairedBootSha256 = pairedBootSha256,
     )
 }
 
-/** Explicit environment repair shares the existing boot transaction, without SDK-only dispatch. */
-internal fun installUltraKernelUpdate(taskId: String): FlashResult {
-    check(ModeRuntime.active == dev.maplesu.manager.workmode.WorkMode.LITE) { "ULTRA_KERNEL_UPGRADE_MODE_CHANGED" }
-    val credential = dev.maplesu.manager.modules.UltraRootKeyStore.read(ksuApp)
-        ?.let(dev.maplesu.manager.ultrakernel.UltraKernelCredential::of)
-        ?: error("ULTRA_KERNEL_CREDENTIAL_REQUIRED")
-    val (partition, _) = InstallerServiceClient.analyzeCurrentCarrier(ksuApp)
-    return installStockTarget(
-        target = InstallTargetMode.ULTRA, partition = partition, bootUri = null, taskId = taskId,
+/** Explicit environment repair keeps the proven carrier in the protected install transaction. */
+internal fun installUltraKernelUpdate(taskId: String, onTaskSelected: (String) -> Unit = {},
+                                    verifyScope: () -> Unit): FlashResult {
+    val (observed, partition, signingOptions) = try {
+        verifyScope()
+        check(ModeRuntime.active.let { it == null || it == dev.maplesu.manager.workmode.WorkMode.LITE }) {
+            "ULTRA_KERNEL_UPGRADE_MODE_CHANGED"
+        }
+        val observed = InstallerServiceClient.observeBootChain(ksuApp)
+        val carrier = InstallerServiceClient.installedPartition(ksuApp, observed)
+        verifyScope()
+        Triple(observed, carrier, dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.signingOptions(ksuApp))
+    } catch (error: Exception) {
+        dev.maplesu.manager.installer.rethrowInstallerCancellation(error)
+        val message = "EXCEPTION:" + generateSequence(error as Throwable) { it.cause }
+            .take(4).joinToString(" <- ") { it.toString() }
+        return FlashResult(dev.maplesu.manager.installer.installerFailureExitCode(error),
+            dev.maplesu.manager.runtime.ultra.UltraSdkLogging.redact(message), false, FlashOutcome.FAILED)
+    }
+    fun install(selected: String, selectedTask: String,
+                artifact: dev.maplesu.image.UltraInitBootProducer.Artifact? = null) = installStockTarget(
+        target = InstallTargetMode.ULTRA, partition = selected, bootUri = null, taskId = selectedTask,
         restoreOriginal = false, originalManager = null, conflictAccepted = false, variantId = null,
         normalOptions = null, kmiCatalog = null,
         onStdout = { Log.i(TAG, it) }, onStderr = { Log.w(TAG, it) }, onStage = {},
-        selectedImageOnly = false, preservedCredential = credential,
-        lenovoSigning = dev.maplesu.manager.installer.UltraKernelEnvironmentUpgrade.signingOptions(ksuApp),
+        selectedImageOnly = false,
+        lenovoSigning = signingOptions,
+        initBootArtifact = artifact,
+        verifyScope = verifyScope,
     )
+    val first = install(partition, taskId)
+    val componentFailures = setOf("ULTRA_KERNEL_INIT_BOOT_ARTIFACT_REQUIRED", "ULTRA_INIT_TARGET_KMI_REQUIRED",
+        "ULTRA_INIT_KMI_COMPONENT_MISSING")
+    if (partition != "init_boot" || first.code == 0 || first.outcome != FlashOutcome.FAILED ||
+        componentFailures.none { first.err.contains(it) }) return first
+    var cancellationConfirmed = false
+    val artifact = try {
+        // The failed producer must have released its PRE before a new carrier transaction starts.
+        val cancelled = InstallerServiceClient.installationStatus(ksuApp, taskId, InstallTargetMode.ULTRA)
+        if (cancelled.getString("state") != "CANCELLED") return first.copy(
+            outcome = FlashOutcome.RECOVERY_REQUIRED, err = first.err + "\nINSTALLER_CANCELLATION_UNCONFIRMED")
+        cancellationConfirmed = true
+        verifyScope()
+        val current = InstallerServiceClient.observeBootChain(ksuApp)
+        check(current.slotSuffix == observed.slotSuffix && current.kernelRelease == observed.kernelRelease &&
+            current.firmware == observed.firmware && current.partitions == observed.partitions) { "INSTALLER_DEVICE_CHANGED" }
+        if ("init_boot" !in current.partitions) return first
+        val paired = File(ksuApp.filesDir, "ultra-upgrade-paired-$taskId.img")
+        try {
+            InstallerServiceClient.capturePairedBoot(ksuApp, current, paired)
+            dev.maplesu.manager.ultrakernel.UltraKernelFlow.initBootArtifact(ksuApp, paired)
+                ?.takeIf { it.isKmiComponent } ?: return first
+        } finally { paired.delete() }
+    } catch (error: Exception) {
+        dev.maplesu.manager.installer.rethrowInstallerCancellation(error)
+        val message = dev.maplesu.manager.runtime.ultra.UltraSdkLogging.redact(error.toString())
+        return first.copy(err = first.err + "\n" + message,
+            outcome = if (cancellationConfirmed) first.outcome else FlashOutcome.RECOVERY_REQUIRED)
+    }
+    verifyScope()
+    val selectedTask = java.util.UUID.randomUUID().toString()
+    onTaskSelected(selectedTask)
+    // Retry the same proven init_boot carrier after resolving its actual paired-boot component.
+    val retry = install(partition, selectedTask, artifact)
+    val trace = "ULTRA_KERNEL_UPGRADE_RETRY:firstCarrier=$partition:finalCarrier=$partition"
+    Log.i(TAG, trace)
+    return retry.copy(err = first.err + "\n" + trace + "\n" + retry.err)
 }
 
 /** A builder can stop before any write (including an already-patched input). */
@@ -1118,17 +1165,46 @@ private fun installStockTarget(
     selectedImageOnly: Boolean,
     lenovoSigning: dev.maplesu.manager.installer.LenovoSigningOptions = dev.maplesu.manager.installer.LenovoSigningOptions(),
     vivoInputs: dev.maplesu.manager.installer.VivoCompatibilityInputs = dev.maplesu.manager.installer.VivoCompatibilityInputs(),
-    preservedCredential: dev.maplesu.manager.ultrakernel.UltraKernelCredential? = null,
     initBootArtifact: dev.maplesu.image.UltraInitBootProducer.Artifact? = null,
+    initBootKmi: String? = null,
     pairedBootSnapshot: android.os.Bundle? = null,
+    pairedBootUri: Uri? = null,
+    pairedSourceSha256: String? = null,
+    pairedBootSha256: String? = null,
+    verifyScope: () -> Unit = {},
 ): FlashResult {
+    check(pairedBootUri == null || target == InstallTargetMode.ULTRA && partition == "init_boot" &&
+        bootUri != null && selectedImageOnly && pairedBootSnapshot == null &&
+        (pairedSourceSha256 == null) == (pairedBootSha256 == null)) { "ULTRA_INIT_SELECTED_PAIR_MODE" }
     val id = taskId ?: java.util.UUID.randomUUID().toString()
     return dev.maplesu.manager.installer.LenovoSigningSession(ksuApp, lenovoSigning, target, id,
         bootUri != null && selectedImageOnly, onStdout).use { signing ->
     var exportOnly = false
     var bootCandidate: InstallCandidateImage? = null
+    var preparedRestoreOriginal = restoreOriginal
+    var nativePrepareSubmitted: Boolean? = null
+    var preparedBridgeArtifact: dev.maplesu.image.UltraInitBootProducer.Artifact? = null
+    val componentArtifact by lazy {
+        if (target == InstallTargetMode.ULTRA && partition == "init_boot" && pairedBootUri == null &&
+            initBootArtifact?.isKmiComponent != false) {
+            val kmi = initBootKmi ?: initBootArtifact?.componentKmi?.takeIf(String::isNotBlank)
+                ?: dev.maplesu.manager.installer.KmiRule.parse(deviceKernelRelease().orEmpty())
+                ?: error("ULTRA_INIT_TARGET_KMI_REQUIRED")
+            (initBootArtifact ?: requireNotNull(dev.maplesu.manager.ultrakernel.UltraKernelFlow.initBootArtifact(ksuApp, kmi)) {
+                if (dev.maplesu.manager.ultrakernel.UltraKernelFlow.availableInitBootKmis(ksuApp).isEmpty()) {
+                    "ULTRA_INIT_COMPONENT_UNAVAILABLE: " + ksuApp.getString(R.string.ultra_init_components_unavailable)
+                } else {
+                    "ULTRA_INIT_KMI_COMPONENT_MISSING:$kmi"
+                }
+            }).also {
+                check(it.isKmiComponent && it.componentKmi == kmi) { "ULTRA_INIT_TARGET_COMPONENT_KMI:$kmi:${it.componentKmi}" }
+            }
+        } else null
+    }
     val bridgeArtifact by lazy {
-        if (target == InstallTargetMode.ULTRA && partition == "init_boot") {
+        if (componentArtifact != null) componentArtifact
+        else if (bootUri == null && (ModeRuntime.active == null || ModeRuntime.active == target.workMode)) preparedBridgeArtifact
+        else if (target == InstallTargetMode.ULTRA && partition == "init_boot") {
             if (bootUri == null || pairedBootSnapshot != null) {
                 val observed = InstallerServiceClient.observeBootChain(ksuApp)
                 pairedBootSnapshot?.let { encoded ->
@@ -1144,31 +1220,45 @@ private fun installStockTarget(
                 initBootArtifact?.let { dev.maplesu.manager.ultrakernel.UltraInitBootTargetResolver.resolve(it, paired,
                     dev.maplesu.manager.ultrakernel.UltraKernelContextAssets(ksuApp)) }
                     ?: dev.maplesu.manager.ultrakernel.UltraKernelFlow.initBootArtifact(ksuApp, paired)
-            } else requireNotNull(initBootArtifact) { "ULTRA_INIT_PAIRED_BOOT_REQUIRED" }
+            } else requireNotNull(initBootArtifact) { "ULTRA_KERNEL_INIT_BOOT_ARTIFACT_REQUIRED" }
         } else null
     }
     fun written(): FlashResult {
         InstallerServiceClient.rememberInstallTarget(ksuApp, id, target)
         if (target == InstallTargetMode.ULTRA) {
-            runCatching { dev.maplesu.manager.runtime.ultra.UltraInstallCredentialRecovery.recover(ksuApp) }
-                .onFailure { Log.w(TAG, "Install credential handoff deferred to startup", it) }
         }
         onStage(InstallStage.AWAITING_REBOOT)
         onStdout(ksuApp.getString(R.string.install_image_installed))
         return FlashResult(0, "", true, FlashOutcome.WRITTEN, bootCandidate = bootCandidate)
     }
     fun buildPatched(source: File,
-        recoveredDeployment: dev.maplesu.manager.ultrakernel.UltraKernelDeploymentNamespace? = null): InstallCandidateImage {
+        recoveredDeployment: dev.maplesu.manager.ultrakernel.UltraKernelDeploymentNamespace? = null,
+        explicitArtifact: dev.maplesu.image.UltraInitBootProducer.Artifact? = null): InstallCandidateImage {
+        if (pairedBootUri != null && explicitArtifact == null) {
+            val input = ksuApp.contentResolver.openInputStream(pairedBootUri) ?: error("BOOT_SOURCE_READ_FAILED")
+            val expected = pairedSourceSha256?.let { sourceSha ->
+                dev.maplesu.manager.installer.SelectedBootPairInput.Identity(sourceSha, requireNotNull(pairedBootSha256))
+            }
+            return dev.maplesu.manager.installer.SelectedBootPairInput.use(source, input, ksuApp.cacheDir,
+                dev.maplesu.manager.ImageRepository.MAX_IMAGE_BYTES, expected) { paired, _ ->
+                val artifact = requireNotNull(dev.maplesu.manager.ultrakernel.UltraKernelFlow.initBootArtifact(ksuApp, paired)) {
+                    "ULTRA_KERNEL_INIT_BOOT_ARTIFACT_REQUIRED"
+                }
+                buildPatched(source, recoveredDeployment, artifact)
+            }
+        }
         onStage(InstallStage.PATCHING)
         if (target == InstallTargetMode.ULTRA) {
-            val pairedDeployment = if (partition == "init_boot" && bootUri != null && pairedBootSnapshot != null) {
+            val selectedArtifact = explicitArtifact ?: bridgeArtifact
+            val pairedDeployment = if (selectedArtifact?.isKmiComponent != true && explicitArtifact == null &&
+                partition == "init_boot" && bootUri != null && pairedBootSnapshot != null) {
                 val expected = InstallerServiceClient.decodeSnapshot(pairedBootSnapshot)
                 InstallerServiceClient.verifyInitBootSource(ksuApp, expected, source)
             } else null
             val repository = dev.maplesu.manager.ImageRepository(ksuApp)
             val imported = repository.import(Uri.fromFile(source))
             val built = ultraImageBuildCandidate(repository, imported.report.sha256, onStdout, variantId,
-                imageOnly = exportOnly, initBootArtifact = bridgeArtifact,
+                imageOnly = exportOnly, initBootArtifact = selectedArtifact,
                 recoveredDeployment = pairedDeployment ?: recoveredDeployment)
             return when (built) {
                 is UltraImageBuild.Candidate, is UltraImageBuild.AlreadyPatched -> {
@@ -1176,16 +1266,7 @@ private fun installStockTarget(
                         onStdout("镜像已修补，继续安装")
                         (built as UltraImageBuild.AlreadyPatched).candidate
                     }
-                    val artifact = bridgeArtifact
-                    val expectedCredential = if (result.partition == "init_boot" &&
-                        artifact?.credentialMode == "module-parameter") {
-                        preservedCredential?.withMetadataDisplacement(artifact.metadataDisplacement)
-                    } else preservedCredential
-                    dev.maplesu.manager.ultrakernel.UltraKernelUpdateRequirement.requirePreserved(
-                        expectedCredential, result.credential)
                     check(result.partition == partition) { "ULTRA_KERNEL_CANDIDATE_PARTITION_MISMATCH" }
-                    if (!exportOnly) dev.maplesu.manager.runtime.ultra.UltraInstallCredentials.retainCandidate(
-                        ksuApp, result.image, result.bootSha256, result.credential, id)
                     InstallCandidateImage(result.image, result.bootSha256, result.image.length(), partition)
                 }
                 is UltraImageBuild.Refused -> throw InstallBuildStopped(
@@ -1271,6 +1352,7 @@ private fun installStockTarget(
                 if (stop.result.code == 0) onStdout(stop.result.err) else onStderr(stop.result.err)
                 return stop.result
             } catch (error: Exception) {
+                dev.maplesu.manager.installer.rethrowInstallerCancellation(error)
                 Log.w(TAG, "Selected image patch/export failed", error)
                 val message = ksuApp.getString(R.string.install_image_patch_failed) + " ${error.message.orEmpty()}"
                 onStderr(message)
@@ -1278,8 +1360,9 @@ private fun installStockTarget(
             }
         }
     }
+    val active = ModeRuntime.active
+    verifyScope()
     try {
-        val active = ModeRuntime.active
         if (active != null && active != target.workMode) {
             InstallerServiceClient.rememberModeSwitchTask(ksuApp, id)
             val facade = ModeSwitchRuntime.facadeOrNull() ?: ModeSwitchRuntime.initialize(ksuApp)
@@ -1348,9 +1431,13 @@ private fun installStockTarget(
             } finally { source.delete() }
         }
         // First install and same-mode updates use the same root-owned stock/PRE transaction.
+        nativePrepareSubmitted = false
         val result = StockInstallFlow.install(
             ksuApp, id, target, partition, bootUri, restoreOriginal, originalManager, conflictAccepted,
             onPrepared = { prepared ->
+                preparedRestoreOriginal = prepared.getParcelableArrayList<android.os.Bundle>("partitionRows").orEmpty().any {
+                    it.getString("sourceSha256") != it.getString("preSha256")
+                }
                 prepared.getString("baselineDirectory")?.takeIf(String::isNotBlank)?.let {
                     onStdout(ksuApp.getString(R.string.install_originals_saved, it))
                 }
@@ -1360,13 +1447,22 @@ private fun installStockTarget(
             },
             produce = ::buildPatched,
             onWriting = {
+                verifyScope()
                 onStage(InstallStage.WRITING)
-                onStdout(ksuApp.getString(if (restoreOriginal) R.string.install_stock_restoring else R.string.install_image_writing))
+                onStdout(ksuApp.getString(if (preparedRestoreOriginal) R.string.install_stock_restoring else R.string.install_image_writing))
             },
             signingOptions = lenovoSigning,
             signing = signing,
             log = onStdout,
-            initBootArtifact = bridgeArtifact,
+            initBootArtifact = if (bootUri == null) componentArtifact else bridgeArtifact,
+            onPrepareSubmitted = { nativePrepareSubmitted = true },
+            resolveInitBootArtifact = if (bootUri != null) null else { paired ->
+                (initBootArtifact?.let {
+                    dev.maplesu.manager.ultrakernel.UltraInitBootTargetResolver.resolve(it, paired,
+                        dev.maplesu.manager.ultrakernel.UltraKernelContextAssets(ksuApp))
+                } ?: dev.maplesu.manager.ultrakernel.UltraKernelFlow.initBootArtifact(ksuApp, paired))
+                    .also { preparedBridgeArtifact = it }
+            },
         )
         if (result.getString("state") == "REBOOT_REQUIRED" && result.getBoolean("rebootRequired")) return written()
         val recovered = installerTaskResult(result.getString("state").orEmpty(),
@@ -1379,61 +1475,51 @@ private fun installStockTarget(
         onStderr(message)
         return recovered.copy(err = message)
     } catch (stop: InstallBuildStopped) {
-        if (stop.result.code == 0) onStdout(stop.result.err) else onStderr(stop.result.err)
-        return stop.result
-    } catch (error: InstallerServiceClient.AuthorizationFailure) {
-        if (lenovoSigning.enabled) {
-            val message = "联想 AVB 签名安装失败：${error.message.orEmpty()}；未开始刷写，请重新连接 Root 服务。"
-            onStderr(message)
-            return FlashResult(1, message, false, FlashOutcome.FAILED)
+        val stopped = if (stop.suppressed.none { it.message == "INSTALLER_CANCELLATION_FAILED" }) stop.result else {
+            val cancelled = runCatching { InstallerServiceClient.installationStatus(ksuApp, id, target) }.getOrElse {
+                dev.maplesu.manager.installer.rethrowInstallerCancellation(it)
+                null
+            }?.getString("state") == "CANCELLED"
+            if (cancelled) stop.result else stop.result.copy(outcome = FlashOutcome.RECOVERY_REQUIRED,
+                err = stop.result.err + "\nINSTALLER_CANCELLATION_FAILED", installationSubmitted = nativePrepareSubmitted)
         }
-        if (bootUri != null && target == InstallTargetMode.ULTRA && partition == "boot" &&
-            !dev.maplesu.manager.installer.VivoCompatibility.deviceSupported()) {
-            return installBootFromChosenImage(bootUri, null, variantId, onStdout, onStderr, onStage)
-        }
-        if (bootUri != null) {
-            val source = File.createTempFile("normal-source-", ".img", ksuApp.cacheDir)
-            try {
-                copyInstallerImage(bootUri, source)
-                exportOnly = true
-                val candidate = build(source)
-                val saved = publish(candidate)
-                onStdout(ksuApp.getString(R.string.install_image_saved, saved))
-                val reason = ksuApp.getString(R.string.install_boot_saved_no_root)
-                onStdout(reason)
-                return FlashResult(0, reason, false, FlashOutcome.SAVED_ONLY)
-            } catch (stop: InstallBuildStopped) {
-                onStderr(stop.result.err)
-                return stop.result
-            } catch (failure: Exception) {
-                Log.w(TAG, "Normal image export failed", failure)
-                val message = ksuApp.getString(R.string.install_image_patch_failed) +
-                    "\n" + dev.maplesu.manager.installer.installerFailureDiagnostic(failure)
-                onStderr(message)
-                return FlashResult(1, message, false, FlashOutcome.FAILED)
-            } finally { source.delete() }
-        }
-        val message = ksuApp.getString(R.string.install_root_required)
-        onStderr(message)
-        return FlashResult(1, message, false, FlashOutcome.FAILED)
+        if (stopped.code == 0) onStdout(stopped.err) else onStderr(stopped.err)
+        return stopped
     } catch (error: Exception) {
+        dev.maplesu.manager.installer.rethrowInstallerCancellation(error)
         Log.w(TAG, "Stock installation failed", error)
-        // The root service may have finished a commit after the caller lost its connection.
-        // Query this task; never replay it or report that nothing was written.
-        val status = runCatching { InstallerServiceClient.installationStatus(ksuApp, id, target) }.getOrNull()
+        // Only a submitted or uncertain request can have progressed after losing its reply.
+        val status = if (nativePrepareSubmitted == false) null else runCatching {
+            InstallerServiceClient.installationStatus(ksuApp, id, target)
+        }.getOrElse {
+            dev.maplesu.manager.installer.rethrowInstallerCancellation(it)
+            null
+        }
         if (status?.getString("state") in setOf("REBOOT_REQUIRED", "REBOOT_REQUESTED", "BOOT_IMAGE_VERIFIED", "BOOT_VERIFIED", "VERIFIED")) {
             return written()
         }
-        val recovery = status?.let {
+        val cancellationUnconfirmed = status?.getString("state") != "CANCELLED" &&
+            generateSequence<Throwable>(error) { it.cause }.take(8).any { cause ->
+                cause.suppressed.any { it.message == "INSTALLER_CANCELLATION_FAILED" }
+            }
+        val recovery = if (cancellationUnconfirmed) FlashResult(1, "", false, FlashOutcome.RECOVERY_REQUIRED) else status?.let {
             installerTaskResult(it.getString("state").orEmpty(), it.getBoolean("rebootRequired"), it.getString("error").orEmpty())
-        } ?: FlashResult(1, "", false, FlashOutcome.RECOVERY_REQUIRED)
-        val message = ksuApp.getString(when (recovery.outcome) {
-            FlashOutcome.RESTORED -> R.string.install_image_restored
-            FlashOutcome.RECOVERY_REQUIRED -> R.string.install_image_recovery_required
+        } ?: FlashResult(1, "", false,
+            if (nativePrepareSubmitted == false) FlashOutcome.FAILED else FlashOutcome.RECOVERY_REQUIRED)
+        val accessFailure = com.maplesu.core.ui.screen.install.installSourceAccessFailure(error)
+        val message = ksuApp.getString(when {
+            status == null && accessFailure == com.maplesu.core.ui.screen.install.InstallSourceAccessFailure.ROOT_REQUIRED ->
+                R.string.install_root_required
+            status == null && accessFailure == com.maplesu.core.ui.screen.install.InstallSourceAccessFailure.CHANNEL_UNAVAILABLE ->
+                R.string.install_source_service_unavailable
+            recovery.outcome == FlashOutcome.RESTORED -> R.string.install_image_restored
+            recovery.outcome == FlashOutcome.RECOVERY_REQUIRED -> R.string.install_image_recovery_required
             else -> R.string.install_image_patch_failed
-        }) + "\n" + dev.maplesu.manager.installer.installerFailureDiagnostic(error, status?.getString("error").orEmpty())
+        }) + "\n" + dev.maplesu.manager.installer.installerFailureDiagnostic(error, status?.getString("error").orEmpty()) +
+            if (cancellationUnconfirmed) "\nINSTALLER_CANCELLATION_FAILED" else ""
         onStderr(message)
-        return recovery.copy(err = message)
+        return recovery.copy(code = dev.maplesu.manager.installer.installerFailureExitCode(error, recovery.code),
+            err = message, installationSubmitted = nativePrepareSubmitted)
     }
     }
 }
@@ -1478,15 +1564,21 @@ private fun installBootIntoCurrentPartition(
         onStage(InstallStage.PATCHING)
         return ultraDirectInstall(observed, transactionTaskId, onStdout, onStderr, variantId, onStage)
     } catch (exception: dev.maplesu.manager.installer.InstallerServiceClient.AuthorizationFailure) {
+        dev.maplesu.manager.installer.rethrowInstallerCancellation(exception)
         Log.w(TAG, "Installation authorization failed", exception)
-        val message = ksuApp.getString(R.string.install_root_required)
+        val failure = com.maplesu.core.ui.screen.install.installSourceAccessFailure(exception)
+        val message = ksuApp.getString(if (failure == com.maplesu.core.ui.screen.install.InstallSourceAccessFailure.CHANNEL_UNAVAILABLE)
+            R.string.install_source_service_unavailable else R.string.install_root_required)
         onStderr(message)
-        return FlashResult(1, message, false, FlashOutcome.FAILED)
+        return FlashResult(dev.maplesu.manager.installer.installerFailureExitCode(exception), message, false, FlashOutcome.FAILED)
     } catch (exception: Exception) {
+        dev.maplesu.manager.installer.rethrowInstallerCancellation(exception)
         Log.w(TAG, "Installation boot-chain observation failed", exception)
-        val message = ksuApp.getString(R.string.install_partition_read_failed)
+        val failure = com.maplesu.core.ui.screen.install.installSourceAccessFailure(exception)
+        val message = ksuApp.getString(if (failure == com.maplesu.core.ui.screen.install.InstallSourceAccessFailure.CHANNEL_UNAVAILABLE)
+            R.string.install_source_service_unavailable else R.string.install_partition_read_failed)
         onStderr(message)
-        return FlashResult(1, message, false, FlashOutcome.FAILED)
+        return FlashResult(dev.maplesu.manager.installer.installerFailureExitCode(exception), message, false, FlashOutcome.FAILED)
     }
 }
 
@@ -1577,8 +1669,6 @@ private fun installBootFromChosenImage(
         onStage(InstallStage.WRITING)
         onStdout(ksuApp.getString(R.string.install_image_writing))
         val installed = try {
-            dev.maplesu.manager.runtime.ultra.UltraInstallCredentials.retainCandidate(
-                ksuApp, built.image, built.bootSha256, built.credential, transactionTaskId)
             dev.maplesu.manager.installer.InstallerServiceClient.installBoot(
                 ksuApp, built.image, observed, rollback, transactionTaskId)
         } catch (exception: Exception) {
@@ -1590,8 +1680,6 @@ private fun installBootFromChosenImage(
         }
         val state = installed.getString("state")
         if (state == "REBOOT_REQUIRED" && installed.getBoolean("rebootRequired")) {
-            runCatching { dev.maplesu.manager.runtime.ultra.UltraInstallCredentialRecovery.recover(ksuApp) }
-                .onFailure { Log.w(TAG, "Install credential handoff deferred to startup", it) }
             onStage(InstallStage.AWAITING_REBOOT)
             onStdout(ksuApp.getString(R.string.install_image_installed))
             return FlashResult(0, "", true, FlashOutcome.WRITTEN)
@@ -1780,14 +1868,14 @@ suspend fun getSupportedKmis(): List<String> = withContext(Dispatchers.IO) {
  * `null` = 读不到 / ksud 未部署（**不等于"全都有"**）：分派把 Normal 的 `kmiCatalogKnown`
  * 标 false，产物是否存在最终由 ksud 的内嵌资产查找硬失败兜底（绝不换用别的 KMI）。
  *
- * 只有 Normal 目标才会调用：Ultra 修补不需要 ksud，也不该为此多起一个 root shell。
+ * 普通 UID 只读取 ksud 自带资产索引；安装页的 Normal 文件 KMI 选择复用同一目录。
  */
-private fun packagedKmiCatalog(): Collection<String>? = runCatching {
-    val daemon = File(ksuApp.applicationInfo.nativeLibraryDir, "libksud_ksu.so")
+internal fun packagedKmiCatalog(context: Context = ksuApp): List<String>? = runCatching {
+    val daemon = File(context.applicationInfo.nativeLibraryDir, "libksud_ksu.so")
     val result = dev.maplesu.manager.runtime.ultra.ProcessSuExec.exec(
         listOf(daemon.path, "boot-info", "supported-kmis"), 10_000, null)
     if (!result.ok) return@runCatching null
-    result.output.lines().map(String::trim).filter(String::isNotEmpty)
+    result.output.lines().map(String::trim).filter(String::isNotEmpty).distinct().sorted()
 }.getOrNull()?.takeIf { it.isNotEmpty() }
 
 /**

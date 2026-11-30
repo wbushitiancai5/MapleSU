@@ -7,6 +7,10 @@ import android.content.Context
 import android.os.Looper
 import android.os.SystemClock
 import java.security.MessageDigest
+import java.util.concurrent.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import android.util.Log
 import dev.maplesu.manager.runtime.ultra.bridge.NativeBridge
@@ -21,7 +25,7 @@ enum class Source { Readback, Persisted, Unknown }
  * 才可能判断「是不是这一版」。字段全部可为空，空即「不知道」——调用方不得把 null 当成
  * 「相同」，也不得把「读不到」说成「已是最新」。
  *
- * @param helperSha256 归一化 key 槽之后的 helper 摘要（64 位小写十六进制）
+ * @param helperSha256 完整 helper 字节摘要（64 位小写十六进制）
  * @param helperPath   设备上的绝对路径（仅供显示/排障）
  * @param helperSize   字节数
  * @param buildId      `maplesu-ultra-5.0.5-r1` 形态；磁盘上不存在该字段，按摘要反查
@@ -61,6 +65,7 @@ data class IdentityVerification(
 data class IdentityObservation(
     val identity: InstalledIdentity,
     val verification: IdentityVerification,
+    val readbackFailure: String? = null,
 )
 
 object UltraInstalledIdentityProbe {
@@ -69,6 +74,7 @@ object UltraInstalledIdentityProbe {
 
     const val PREFS = "ultra-env-identity"
     const val CACHE_TTL_MS = 60_000L
+    internal const val MAINTENANCE_READBACK_TIMEOUT_MS = 5_000
 
     private const val KEY_SHA = "helperSha256"
     private const val KEY_PATH = "helperPath"
@@ -77,7 +83,7 @@ object UltraInstalledIdentityProbe {
     private const val KEY_BOOT = "bootId"
     private const val KEY_AT = "verifiedAtMillis"
     private const val KEY_APP = "appVersion"
-    private const val KEY_CREDENTIAL = "credentialFingerprint"
+    private const val KEY_OWNER_FINGERPRINT = "ownerFingerprint"
 
     private val SHA256 = Regex("""[0-9a-f]{64}""")
     private val HELPER_PATH = Regex("/data/[A-Za-z0-9]{16}/init")
@@ -86,6 +92,11 @@ object UltraInstalledIdentityProbe {
     data class Readback(val sha256: String, val path: String, val size: Long)
 
     private val cache = UltraIdentityReadCache(SystemClock::elapsedRealtime, CACHE_TTL_MS)
+
+    @Volatile private var locatedHelper: Pair<String, InstalledIdentity>? = null
+
+    private val completedReadbacks = MutableStateFlow(0L)
+    val readbackRevision = completedReadbacks.asStateFlow()
 
     @Volatile
     private var bridgeIdentity: NativeReceipt? = null
@@ -100,37 +111,54 @@ object UltraInstalledIdentityProbe {
      *
      * @param client 使用当前环境的 SDK Root 通道回读，不依赖独立的 su 授权。
      */
-    fun read(context: Context, client: UltraRuntimeClient, force: Boolean = false): InstalledIdentity {
+    fun read(context: Context, client: UltraRuntimeClient, force: Boolean = false): InstalledIdentity =
+        readWithBudget(context, client, force, 300) {}
+
+    private fun readWithBudget(context: Context, client: UltraRuntimeClient, force: Boolean,
+                               timeoutMillis: Int, failure: (NativeReceipt?) -> Unit): InstalledIdentity {
+        if (Thread.currentThread().isInterrupted) throw CancellationException("IDENTITY_READBACK_INTERRUPTED")
         check(Looper.myLooper() != Looper.getMainLooper()) { "ULTRA_IDENTITY_BACKGROUND_THREAD_REQUIRED" }
-        val key = keyFingerprint(context)
+        val owner = ownerFingerprint(context)
         val bootId = UltraEnvironmentAutoSetup.currentBootId()
-        return cache.read(key, bootId, force) {
-            val identity = readFromDevice(context, client)
+        var completedReadback = false
+        val observed = cache.read(owner, bootId, force) {
+            val identity = readFromDevice(context, client, timeoutMillis, failure)
                 ?: readPersisted(context)
                 ?: InstalledIdentity.unknown(bootId)
-            if (key != keyFingerprint(context) || bootId != UltraEnvironmentAutoSetup.currentBootId()) {
+            if (Thread.currentThread().isInterrupted || owner != ownerFingerprint(context) || bootId != UltraEnvironmentAutoSetup.currentBootId()) {
                 InstalledIdentity.unknown()
             } else {
                 Log.i(TAG, "identity source=${identity.source} known=${identity.known} buildId=${identity.buildId.orEmpty()}")
+                completedReadback = identity.source == Source.Readback
                 identity
             }
         }
+        // A completed live read replaces an earlier display observation. Cached
+        // reads and persisted fallbacks do not create another refresh event.
+        if (completedReadback) completedReadbacks.update { it + 1 }
+        return observed
     }
 
-    private fun keyFingerprint(context: Context): String? {
-        val key = UltraSdkCredentials.read(context)
+    /** A local completion event never starts another helper/SDK read. */
+    fun completedReadback(context: Context): InstalledIdentity? {
+        val fingerprint = ownerFingerprint(context)
+        val bootId = UltraEnvironmentAutoSetup.currentBootId()
+        val identity = cache.peek(fingerprint, bootId)
+        return identity?.takeIf { fingerprint == ownerFingerprint(context) &&
+            bootId == UltraEnvironmentAutoSetup.currentBootId() }
+    }
+
+    private fun ownerFingerprint(context: Context): String? {
         val observation = UltraEnvironmentProbe.currentSnapshot(context)
-        return identityFingerprint(key, observation.managerOwnerIdentity?.takeIf { it.fullUid == android.os.Process.myUid() },
-            UltraEnvironmentAutoSetup.currentBootId(),
-            System.identityHashCode(observation.modeActivation))
+        return identityFingerprint(observation.managerOwnerIdentity?.takeIf { it.fullUid == android.os.Process.myUid() },
+            UltraEnvironmentAutoSetup.currentBootId(), System.identityHashCode(observation.modeActivation))
     }
 
-    /** Identity partitions cached file evidence; none of these fields grant Root. */
-    internal fun identityFingerprint(key: String?, owner: UltraRuntimeClient.ManagerOwnerIdentity?,
-                                     bootId: String?, activation: Int): String? {
-        val material = key ?: owner?.takeIf { !bootId.isNullOrBlank() }
-            ?.let { "owner:${it.fullUid}:${it.epoch}:${it.hostInstance}:$bootId:$activation" } ?: return null
-        return MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.US_ASCII))
+    /** Cache scope is an installation observation, never authorization. */
+    internal fun identityFingerprint(owner: UltraRuntimeClient.ManagerOwnerIdentity?, bootId: String?, activation: Int): String? {
+        if (bootId.isNullOrBlank() || owner == null) return null
+        val material = "owner:${owner.fullUid}:${owner.epoch}:${owner.hostInstance}:$bootId:$activation"
+        return MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 
@@ -145,18 +173,36 @@ object UltraInstalledIdentityProbe {
         client: UltraRuntimeClient,
         attempts: Int = 1,
         delayMillis: Long = 0L,
+        readbackTimeoutMillis: Int = 300,
     ): IdentityObservation {
         var last = IdentityObservation(
             InstalledIdentity.unknown(),
             IdentityVerification(false, "IDENTITY_UNREADABLE", null),
         )
         repeat(attempts.coerceAtLeast(1)) { index ->
-            val identity = read(context, client, force = true)
+            var failedReadback: NativeReceipt? = null
+            var readbackFailed = false
+            val identity = readWithBudget(context, client, true, readbackTimeoutMillis) {
+                readbackFailed = true
+                failedReadback = it
+            }
             val verification = verifyAgainstBundled(identity)
-            last = IdentityObservation(identity, verification)
+            val failure = if (!readbackFailed) null else {
+                val code = if (failedReadback?.succeeded == true) "IDENTITY_READBACK_RECEIPT_INVALID"
+                    else failedReadback?.sdkError?.takeIf { it.matches(Regex("[A-Za-z0-9_]{1,96}")) } ?: "NO_RECEIPT"
+                val stage = failedReadback?.data?.optString("failureStage")
+                    ?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) } ?: "readback"
+                "$code:$stage:${failedReadback?.data?.optInt("systemError") ?: 0}"
+            }
+            last = IdentityObservation(identity, verification, failure)
             if (verification.verified) return last
+            if (Thread.currentThread().isInterrupted || failedReadback?.data?.optBoolean("cleanupPending") == true ||
+                failedReadback?.data?.optBoolean("timedOut") == true) return last
             if (index + 1 < attempts && delayMillis > 0) {
-                runCatching { Thread.sleep(delayMillis) }
+                try { Thread.sleep(delayMillis) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return last
+                }
             }
         }
         return last
@@ -167,11 +213,12 @@ object UltraInstalledIdentityProbe {
         cache.invalidate()
     }
 
-    private fun readFromDevice(context: Context, client: UltraRuntimeClient): InstalledIdentity? {
-        val helperPath = installedHelperPath(UltraSdkCredentials.read(context))
-        val offset = keySlotOffset()
+    private fun readFromDevice(context: Context, client: UltraRuntimeClient, timeoutMillis: Int,
+                               failure: (NativeReceipt?) -> Unit): InstalledIdentity? {
+        val fingerprint = ownerFingerprint(context) ?: return null
+        val helperPath: String? = null
         // Read the installed length, including helpers from an older build.
-        val line = locateInstalledHelper(client, helperPath, offset)
+        val line = locateInstalledHelper(client, helperPath, timeoutMillis, failure)
             ?: return null
         if (helperPath != null && line.path != helperPath || line.size <= 0) return null
         return InstalledIdentity(
@@ -181,15 +228,19 @@ object UltraInstalledIdentityProbe {
             buildId = buildIdFor(line.sha256, readPersisted(context)),
             bootId = UltraEnvironmentAutoSetup.currentBootId(),
             source = Source.Readback,
-        )
+        ).also { if (fingerprint == ownerFingerprint(context)) locatedHelper = fingerprint to it }
     }
 
-    private fun locateInstalledHelper(client: UltraRuntimeClient, path: String?, offset: Long?): Readback? {
-        val result = runCatching { client.readInstalledHelper(path, offset) }
-            .onFailure { Log.w(TAG, "identity readback threw ${it.javaClass.simpleName}") }
-            .getOrNull()
+    private fun locateInstalledHelper(client: UltraRuntimeClient, path: String?, timeoutMillis: Int,
+                                      failure: (NativeReceipt?) -> Unit): Readback? {
+        val result = try { client.readInstalledHelper(path, timeoutMillis) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: InterruptedException) { Thread.currentThread().interrupt(); throw CancellationException("IDENTITY_READBACK_INTERRUPTED") }
+        catch (error: Exception) { Log.w(TAG, "identity readback threw ${error.javaClass.simpleName}"); null }
         if (result == null || !result.succeeded) {
-            val diagnostics = listOf("failureStage", "elapsedUs", "systemError", "uidError", "modeError",
+            failure(result)
+            val diagnostics = listOf("failureStage", "rootPhase", "timeoutMillis", "elapsedUs", "completionUs",
+                "admissionUs", "forkUs", "authenticationUs", "sourceUs", "receiveUs", "waitUs", "systemError", "uidError", "modeError",
                 "channelError", "sdkError", "credentialsError", "rootSystemError", "producerError", "sinkError",
                 "transportError", "waitError", "admissionError", "readAttempted", "headerReceived", "producerEndReceived",
                 "sourceEof", "metadataStable", "pathStable", "rootCheckpointReceived", "receiptComplete", "streamEof",
@@ -199,7 +250,7 @@ object UltraInstalledIdentityProbe {
                 "terminationError", "childStatusValid", "childStatus").mapNotNull { field ->
                 val value = result?.data?.opt(field)
                 when {
-                    field == "failureStage" && value is String && value.matches(Regex("[A-Za-z0-9_-]{1,64}")) -> "$field=$value"
+                    field in setOf("failureStage", "rootPhase") && value is String && value.matches(Regex("[A-Za-z0-9_-]{1,64}")) -> "$field=$value"
                     value is Boolean || value is Number || value is String && value.toLongOrNull() != null -> "$field=$value"
                     else -> null
                 }
@@ -207,8 +258,13 @@ object UltraInstalledIdentityProbe {
             Log.i(TAG, UltraSdkLogging.redact("identity readback unavailable sdkError=${result?.sdkError} $diagnostics"))
             return null
         }
-        return if (path == null) parseOwnerReadback(result, offset, android.os.Process.myUid())
-            else parseReadback(result, path, offset)
+        val readback = if (path == null) parseOwnerReadback(result, android.os.Process.myUid())
+            else parseReadback(result, path)
+        if (readback == null) failure(result)
+        else Log.i(TAG, "identity readback complete timeoutMillis=$timeoutMillis " +
+            listOf("admissionUs", "forkUs", "authenticationUs", "sourceUs", "receiveUs", "waitUs", "elapsedUs")
+                .joinToString(" ") { "$it=${result.data?.optLong(it) ?: 0L}" })
+        return readback
     }
 
     // --- 持久化 ---------------------------------------------------------------------
@@ -220,9 +276,9 @@ object UltraInstalledIdentityProbe {
     fun persist(context: Context, identity: InstalledIdentity): Boolean {
         val sha = normalizeSha(identity.helperSha256) ?: return false
         if (identity.source != Source.Readback) return false
-        val fingerprint = keyFingerprint(context) ?: return false
+        val fingerprint = ownerFingerprint(context) ?: return false
         return context.ultraPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_CREDENTIAL, fingerprint)
+            .putString(KEY_OWNER_FINGERPRINT, fingerprint)
             .putString(KEY_SHA, sha)
             .putString(KEY_PATH, identity.helperPath)
             .putLong(KEY_SIZE, identity.helperSize ?: -1L)
@@ -237,11 +293,9 @@ object UltraInstalledIdentityProbe {
     fun readPersisted(context: Context): InstalledIdentity? {
         val prefs = context.ultraPreferences(PREFS, Context.MODE_PRIVATE)
         val sha = normalizeSha(prefs.getString(KEY_SHA, null)) ?: return null
-        val fingerprint = prefs.getString(KEY_CREDENTIAL, null)
-        val currentFingerprint = keyFingerprint(context) ?: return null
-        val expectedPath = installedHelperPath(UltraSdkCredentials.read(context))
-        if (fingerprint != null && fingerprint != currentFingerprint) return null
-        if (fingerprint == null && (expectedPath == null || prefs.getString(KEY_PATH, null) != expectedPath)) return null
+        val fingerprint = prefs.getString(KEY_OWNER_FINGERPRINT, null)
+        val currentFingerprint = ownerFingerprint(context) ?: return null
+        if (fingerprint != currentFingerprint) return null
         return InstalledIdentity(
             helperSha256 = sha,
             helperPath = prefs.getString(KEY_PATH, null),
@@ -262,6 +316,7 @@ object UltraInstalledIdentityProbe {
     /** 身份不再可信时（卸载/身份冲突）清掉持久化，下次读回失败会回到 Unknown。 */
     fun clear(context: Context) {
         cache.invalidate()
+        locatedHelper = null
         context.ultraPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
     }
 
@@ -277,10 +332,6 @@ object UltraInstalledIdentityProbe {
     /** 随包 helper 字节数；未知 → null，仅作随包身份信息。 */
     fun bundledHelperSizeBytes(): Long? = UltraSdkBuild.HELPER_SIZE.takeIf { it > 0 }
         ?: bridgeIdentity()?.int("helperSize")?.toLong()?.takeIf { it > 0 }
-
-    /** helper 内嵌 rootKey 槽的偏移；未知 → null（不做清零，摘要按原样比较）。 */
-    fun keySlotOffset(): Long? = UltraSdkBuild.KEY_SLOT_OFFSET.takeIf { it > 0 }
-        ?: bridgeIdentity()?.int("helperKeySlotOffset")?.toLong()?.takeIf { it > 0 }
 
     /** 桥侧随包身份（只读，不调用 SDK）。失败/不可用一律 null。 */
     fun bridgeReceipt(): NativeReceipt? = bridgeIdentity()
@@ -338,19 +389,17 @@ object UltraInstalledIdentityProbe {
 
     // --- 纯函数（主机可测） ---------------------------------------------------------
 
-    /** Matches the SDK's get_kernel_file_dir_path; never enumerate its hidden directory. */
-    fun installedHelperPath(rootKey: String?): String? = rootKey
-        ?.takeIf { it.matches(Regex("[A-Za-z0-9]{48}")) }
-        ?.let { "/data/${it.take(16)}/init" }
+    /** Only a complete authenticated namespace readback may publish a helper path. */
+    fun installedHelperPath(): String? {
+        val owner = UltraEnvironmentProbe.currentSnapshot().managerOwnerIdentity
+        val fingerprint = identityFingerprint(owner, UltraEnvironmentAutoSetup.currentBootId(),
+            System.identityHashCode(dev.maplesu.manager.workmode.ModeRuntime.activation)) ?: return null
+        return locatedHelper?.takeIf { it.first == fingerprint }?.second?.helperPath?.takeIf(HELPER_PATH::matches)
+    }
 
-    /** A prefix digest or a persisted/legacy shell receipt is not a completed native read. */
-    fun parseReadback(receipt: NativeReceipt?, expectedPath: String, slotOffset: Long?): Readback? =
-        parseReadback(receipt, expectedPath, slotOffset, null)
-
-    internal fun parseOwnerReadback(receipt: NativeReceipt?, slotOffset: Long?, fullUid: Int): Readback? =
-        parseReadback(receipt, null, slotOffset, fullUid)
-
-    private fun parseReadback(receipt: NativeReceipt?, expectedPath: String?, slotOffset: Long?, fullUid: Int?): Readback? {
+    fun parseReadback(receipt: NativeReceipt?, expectedPath: String): Readback? = parseReadback(receipt, expectedPath, null)
+    internal fun parseOwnerReadback(receipt: NativeReceipt?, fullUid: Int): Readback? = parseReadback(receipt, null, fullUid)
+    private fun parseReadback(receipt: NativeReceipt?, expectedPath: String?, fullUid: Int?): Readback? {
         if (receipt == null || !receipt.succeeded || expectedPath != null && !HELPER_PATH.matches(expectedPath)) return null
         val json = runCatching { JSONObject(receipt.raw) }.getOrNull() ?: return null
         fun integer(objectValue: JSONObject, field: String): Long? = when (val value = objectValue.opt(field)) {
@@ -385,12 +434,10 @@ object UltraInstalledIdentityProbe {
                 deployment.opt("handle") as? String != "0000000000000000") return null
         }
         val size = integer(data, "size") ?: return null
-        val offset = slotOffset?.takeIf { it > 0 } ?: 0L
         if (integer(data, "abiVersion") != 1L || data.opt("complete") as? Boolean != true ||
             data.opt("rootVerified") as? Boolean != true || expectedPath != null && path != expectedPath ||
             !SHA256.matches(sha) || size !in 4096L..9_007_199_254_740_991L ||
-            integer(data, "bytesRead") != size || integer(data, "normalizedOffset") != offset ||
-            offset > size || 4096L > size - offset) return null
+            integer(data, "bytesRead") != size || integer(data, "normalizedOffset") != 0L) return null
         return Readback(sha, path, size)
     }
 

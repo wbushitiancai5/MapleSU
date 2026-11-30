@@ -18,6 +18,7 @@
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
+#include <linux/pid_namespace.h>
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
@@ -88,6 +89,10 @@ _Static_assert(MSU_MANAGEMENT_CRED_UCOUNTS == 0 || MSU_MANAGEMENT_CRED_UCOUNTS =
 #if defined(__GNUC__)
 _Static_assert(__builtin_types_compatible_p(typeof(&prepare_creds),
     struct cred *(*)(void)), "management prepare_creds ABI");
+#ifdef MSU_BOOT_SDK_NATIVE
+_Static_assert(__builtin_types_compatible_p(typeof(&prepare_kernel_cred),
+    struct cred *(*)(struct task_struct *)), "management prepare_kernel_cred ABI");
+#endif
 _Static_assert(__builtin_types_compatible_p(typeof(&commit_creds),
     int (*)(struct cred *)), "management commit_creds ABI");
 _Static_assert(__builtin_types_compatible_p(typeof(&abort_creds),
@@ -257,7 +262,7 @@ struct msu_management_session {
     struct msu_legacy_gateway *legacy_gateway;
     u64 id, exec_id;
     u32 principal_uid, epoch, references;
-    bool attached, legacy_active, legacy_opened;
+    bool attached, legacy_active, legacy_opened, root;
 };
 
 struct msu_publication;
@@ -296,7 +301,7 @@ struct msu_shared_bool {
     u8 *address;
     u64 id, published_address;
     u32 epoch, references;
-    bool reserved, creator_reference, quarantined, legacy;
+    bool reserved, creator_reference, quarantined, legacy, root;
 };
 
 struct msu_publication_member {
@@ -338,7 +343,7 @@ struct msu_publication {
     bool reserved, canceled, ever_exposed, enabled, entry_restored;
     bool retire_requested, payload_released, quarantined;
     bool entry_drained, gate_drained;
-    bool native_text_owned, legacy;
+    bool native_text_owned, legacy, root;
 };
 
 /* Sleepable order: session (when present) -> service construction (when present)
@@ -407,8 +412,20 @@ static bool msu_management_host_matches(maplesu_host_instance value)
     return value.low == management.host.low && value.high == management.host.high;
 }
 
+/* Protocol addresses retain the caller's ARM64 top-byte tag. Nofault user
+ * access and range checks consume the same canonical user address. */
+static void __user *msu_management_user_pointer(u64 address)
+{
+#ifdef CONFIG_ARM64
+    return (void __user *)untagged_addr((unsigned long)address);
+#else
+    return (void __user *)(unsigned long)address;
+#endif
+}
+
 static bool msu_management_user_range(u64 address, u32 length)
 {
+    address = (unsigned long)msu_management_user_pointer(address);
     return address && length && address <= ~0ULL - (length - 1) &&
         !(address & (1ULL << 55));
 }
@@ -444,8 +461,7 @@ u64 msu_management_capabilities(void)
 #endif
     if (!msu_management_code_available()) return capabilities;
     capabilities |= MAPLESU_CAP_CODE_RESERVE;
-#if defined(MSU_MANAGEMENT_PUBLICATION_GATE_VERIFIED) && MSU_MANAGEMENT_PUBLICATION_GATE_VERIFIED && \
-    defined(CONFIG_TASKS_RCU) && defined(MSU_MANAGEMENT_NATIVE_TEXT_OWNER) && MSU_MANAGEMENT_NATIVE_TEXT_OWNER
+#if defined(CONFIG_TASKS_RCU) && defined(MSU_MANAGEMENT_NATIVE_TEXT_OWNER) && MSU_MANAGEMENT_NATIVE_TEXT_OWNER
     capabilities |= MAPLESU_CAP_PUBLICATION;
 #endif
     return capabilities;
@@ -564,7 +580,7 @@ static bool msu_publication_lifetime_valid(struct msu_publication *publication)
     if (publication->service) {
         if (!msu_runtime_service_live(publication->service) ||
             !msu_runtime_service_entry(publication->service, publication->entry)) return false;
-    } else if (!publication->legacy &&
+    } else if (!publication->legacy && !publication->root &&
         publication->epoch != msu_manager_owner_epoch(management.owner)) return false;
     for (i = 0; i < publication->count; ++i) {
         struct msu_shared_bool *shared = publication->members[i].shared_bool;
@@ -572,7 +588,7 @@ static bool msu_publication_lifetime_valid(struct msu_publication *publication)
         if (publication->members[i].role == MAPLESU_PUBLICATION_SHARED_BOOL) {
             if (!shared || !shared->address || !shared->references || shared->quarantined ||
                 shared->service != publication->service ||
-                shared->legacy != publication->legacy ||
+                shared->legacy != publication->legacy || shared->root != publication->root ||
                 (!shared->service && shared->epoch != publication->epoch)) return false;
         } else if (!resource || !resource->reserved || resource->consumed ||
             resource->quarantined || resource->publication != publication) return false;
@@ -1073,6 +1089,52 @@ static bool msu_management_task_matches(struct msu_management_session *session)
         MSU_DYN_FIELD(current, task_struct, self_exec_id) == session->exec_id;
 }
 
+static bool msu_management_root_current(void)
+{
+    return msu_dynamic_current_user_ns() == &init_user_ns &&
+        !__kuid_val(msu_dynamic_current_uid()) &&
+        !__kuid_val(msu_dynamic_current_euid()) &&
+        msu_dynamic_current_cred() == msu_dynamic_current_real_cred();
+}
+
+/* The existing dialect transports both identities. Root admits runtime work,
+ * never an APK claim, installation transaction or persistent UID policy. */
+static bool msu_management_root_operation(u32 command, const maplesu_management_v3 *operation)
+{
+    switch (command) {
+    case MAPLESU_REQUEST_QUERY:
+    case MAPLESU_REQUEST_ECHO64:
+    case MAPLESU_REQUEST_READ:
+    case MAPLESU_REQUEST_SESSION_OPEN:
+    case MAPLESU_REQUEST_SESSION_CLOSE:
+    case MAPLESU_REQUEST_ALLOC:
+    case MAPLESU_REQUEST_WRITE:
+    case MAPLESU_REQUEST_EXEC:
+    case MAPLESU_REQUEST_RELEASE:
+    case MAPLESU_REQUEST_CRED_ROOT:
+    case MAPLESU_REQUEST_CRED_CAPS:
+    case MAPLESU_REQUEST_CRED_PROCATTR:
+    case MAPLESU_REQUEST_TASK_STATE:
+    case MAPLESU_REQUEST_PUBLICATION_PREPARE:
+    case MAPLESU_REQUEST_PUBLICATION_PUBLISH:
+    case MAPLESU_REQUEST_PUBLICATION_DISABLE:
+    case MAPLESU_REQUEST_PUBLICATION_RETIRE:
+    case MAPLESU_REQUEST_SHARED_BOOL_CREATE:
+    case MAPLESU_REQUEST_SHARED_BOOL_STORE:
+    case MAPLESU_REQUEST_SHARED_BOOL_RELEASE:
+    case MAPLESU_REQUEST_DEPLOYMENT_READ:
+    case MAPLESU_REQUEST_SU_RUNTIME_READ:
+        return true;
+    case MAPLESU_REQUEST_UID_COMMIT:
+    case MAPLESU_REQUEST_UID_READBACK:
+        /* Only the existing factory's durable-policy projection. A user UID
+         * table handle remains Owner-only; no root transaction creates policy. */
+        return !operation || !operation->handle;
+    default:
+        return false;
+    }
+}
+
 static int msu_management_check_expected_cred(struct msu_management_session *session,
     const struct cred *expected)
 {
@@ -1093,6 +1155,10 @@ static int msu_management_check_expected_cred(struct msu_management_session *ses
             !READ_ONCE(session->attached) || !msu_management_task_matches(session) ||
             (MSU_DYN_FIELD(current, task_struct, flags) & PF_EXITING) || msu_dynamic_current_cred() != expected ||
             msu_dynamic_current_real_cred() != expected || !msu_runtime_service_live(session->service)) goto stale;
+        return 0;
+    }
+    if (session->root) {
+        if (!READ_ONCE(management.ready) || !msu_management_root_current()) goto stale;
         return 0;
     }
     if (msu_manager_owner_epoch(management.owner) != session->epoch) goto stale;
@@ -1131,7 +1197,7 @@ static bool msu_management_construction_live(struct msu_management_session *sess
 {
     if (session) return READ_ONCE(session->attached) &&
         (session->legacy_gateway ? session->legacy_active :
-            (session->helper ? msu_runtime_service_live(session->service) :
+            (session->helper ? msu_runtime_service_live(session->service) : session->root ||
                 session->epoch == msu_manager_owner_epoch(management.owner)));
     return msu_runtime_service_live(service);
 }
@@ -1172,6 +1238,29 @@ int msu_management_authorize(u32 *principal_uid, u32 *epoch)
     return 0;
 }
 
+int msu_management_authorize_request(u32 command, u32 *principal_uid, u32 *epoch)
+{
+    struct msu_management_session *session;
+    int error = msu_management_authorize(principal_uid, epoch);
+    if (!principal_uid || !epoch) return error;
+    if (!error) {
+        if (!*principal_uid && !msu_management_current_helper() &&
+            !msu_management_root_operation(command, NULL)) return -EPERM;
+        return 0;
+    }
+    /* Never replace a stale, interrupted or revoked session with root access. */
+    if (error != -EPERM || !READ_ONCE(management.ready) ||
+        !msu_management_root_operation(command, NULL) || !msu_management_root_current()) return error;
+    session = msu_management_get(0);
+    if (session) {
+        msu_management_put(session);
+        return error;
+    }
+    *principal_uid = 0;
+    *epoch = 1; /* Host-scoped; root sessions additionally pin exact task/mm/exec/cred. */
+    return 0;
+}
+
 static int msu_runtime_service_bind_session_locked(struct msu_management_session *session,
     const maplesu_host_instance *host, u64 service_id, u64 publication_id)
 {
@@ -1197,7 +1286,7 @@ static int msu_runtime_service_bind_session_locked(struct msu_management_session
     error = msu_management_check(session);
     if (error) goto unlock_publication;
     raw_spin_lock_irqsave(&msu_management_lock, flags);
-    if (publication->id != publication_id || session->legacy_gateway || !session->attached ||
+    if (publication->id != publication_id || session->legacy_gateway || session->root || !session->attached ||
         session->epoch != msu_manager_owner_epoch(management.owner) || service->factory_owned ||
         !msu_runtime_service_live(service) ||
         !msu_runtime_service_entry(service, publication->entry) ||
@@ -1362,6 +1451,7 @@ static int msu_shared_bool_acquire_domain(struct msu_management_session *session
         address != shared->published_address || !shared->address ||
         !shared->references || shared->quarantined ||
         shared->legacy != !!(session && session->legacy_gateway) ||
+        shared->root != !!(session && session->root) ||
         (service ? shared->service != service :
             (shared->service ? !msu_runtime_service_live(shared->service) :
                 shared->epoch != session->epoch)))) error = -ESTALE;
@@ -1421,6 +1511,7 @@ static int msu_shared_bool_create_domain(struct msu_management_session *session,
     shared->epoch = session ? session->epoch : 0;
     shared->service = service;
     shared->legacy = session && session->legacy_gateway;
+    shared->root = session && session->root;
     raw_spin_unlock_irqrestore(&msu_management_lock, flags);
     mutex_lock(&shared->operation);
     address = vmalloc(PAGE_SIZE);
@@ -1456,7 +1547,7 @@ static int msu_shared_bool_create(struct msu_management_session *session,
     const maplesu_management_v3 *operation, maplesu_response_owner_v3 *response)
 {
     u8 value;
-    if (copy_from_user_nofault(&value, (void __user *)(unsigned long)operation->data_user, 1))
+    if (copy_from_user_nofault(&value, msu_management_user_pointer(operation->data_user), 1))
         return -EFAULT;
     return msu_shared_bool_create_domain(session, NULL, value, response);
 }
@@ -1471,7 +1562,7 @@ static int msu_shared_bool_update(struct msu_management_session *session,
     int error;
     response->metadata_address = operation->handle;
     if (!release) {
-        if (copy_from_user_nofault(&value, (void __user *)(unsigned long)operation->data_user, 1))
+        if (copy_from_user_nofault(&value, msu_management_user_pointer(operation->data_user), 1))
             return -EFAULT;
         if (value > 1) return -EINVAL;
     }
@@ -1482,14 +1573,17 @@ static int msu_shared_bool_update(struct msu_management_session *session,
     mutex_lock(&shared->operation);
     error = msu_management_check(session);
     if (error) goto out;
-    if (shared->legacy != !!session->legacy_gateway) { error = -EPERM; goto out; }
+    if (shared->legacy != !!session->legacy_gateway || shared->root != session->root) {
+        error = -EPERM; goto out;
+    }
     if (operation->address != shared->published_address) { error = -ESTALE; goto out; }
     if (release) {
         error = msu_shared_bool_drop_creator(shared, session, &response->metadata_length);
     } else {
         raw_spin_lock_irqsave(&msu_management_lock, flags);
         if (!session->attached || !shared->address || !shared->references || shared->quarantined ||
-            (!session->legacy_gateway && msu_manager_owner_epoch(management.owner) != session->epoch) ||
+            (!session->legacy_gateway && !session->root &&
+                msu_manager_owner_epoch(management.owner) != session->epoch) ||
             (shared->service ? !msu_runtime_service_live(shared->service) :
                 shared->epoch != session->epoch)) error = -ESTALE;
         else {
@@ -1613,10 +1707,10 @@ void msu_management_owner_invalidated(struct msu_manager_owner *owner)
     for (i = 0; i < MSU_MANAGEMENT_SLOTS; ++i) {
         struct msu_management_session *session = management.sessions[i];
         struct msu_publication *publication = &management.publications[i];
-        if (session && !session->helper && !session->legacy_gateway && session->epoch != epoch)
+        if (session && !session->helper && !session->legacy_gateway && !session->root && session->epoch != epoch)
             msu_management_detach_locked(session);
         if (publication->reserved && publication->ever_exposed &&
-            !publication->service && !publication->legacy && publication->epoch != epoch) {
+            !publication->service && !publication->legacy && !publication->root && publication->epoch != epoch) {
             publication->enabled = false;
             publication->retire_requested = true;
             schedule_work(&publication->cleanup);
@@ -1788,7 +1882,7 @@ static int msu_management_open_output(struct msu_management_session *session,
         &metadata, &descriptor);
     if (!error) {
         response->metadata_address = descriptor;
-        if (copy_to_user_nofault((void __user *)(unsigned long)operation->data_user,
+        if (copy_to_user_nofault(msu_management_user_pointer(operation->data_user),
                 &metadata, sizeof(metadata))) error = -EFAULT;
     }
     if (!error) error = msu_management_check(session);
@@ -1835,7 +1929,8 @@ static int msu_management_open(const maplesu_request_owner_v3 *request,
         if (error) return error;
         if (!helper || !epoch || !service_id) { error = -ESTALE; goto put_helper; }
     } else {
-        if (!msu_manager_owner_allowed(management.owner, uid, &epoch)) return -EPERM;
+        if (msu_management_root_current()) epoch = 1;
+        else if (!msu_manager_owner_allowed(management.owner, uid, &epoch)) return -EPERM;
         if (request->expected_epoch != epoch) return -ESTALE;
     }
     raw_spin_lock_irqsave(&msu_management_lock, flags);
@@ -1866,6 +1961,7 @@ static int msu_management_open(const maplesu_request_owner_v3 *request,
     session->original = msu_dynamic_get_current_cred();
     session->active = msu_dynamic_get_cred(session->original);
     session->helper = helper;
+    session->root = !helper && !uid;
     session->service = service;
     session->exec_id = MSU_DYN_FIELD(current, task_struct, self_exec_id);
     session->principal_uid = uid;
@@ -2086,7 +2182,7 @@ static int msu_management_write(struct msu_management_session *session,
     bytes = vmalloc(operation->flags & MAPLESU_MANAGEMENT_WRITE_TEXT ?
         ALIGN(operation->length, sizeof(u32)) : operation->length);
     if (!bytes) return -ENOMEM;
-    if (copy_from_user_nofault(bytes, (void __user *)(unsigned long)operation->data_user,
+    if (copy_from_user_nofault(bytes, msu_management_user_pointer(operation->data_user),
         operation->length)) { error = -EFAULT; goto out; }
     error = msu_management_check(session);
     if (error) goto out;
@@ -2200,6 +2296,10 @@ static int msu_publication_prepare_snapshot(struct msu_management_session *sessi
     unsigned int i, j, gate_count = 0;
     bool payload_found = false;
     int error = msu_publication_descriptor_check(&descriptor);
+    _Static_assert(MAPLESU_PRIVATE_RETURN_CONTROL_OFFSET >= sizeof(maplesu_publication_control_v3),
+        "private return control follows public control");
+    _Static_assert(MAPLESU_PRIVATE_RETURN_CONTROL_OFFSET +
+        sizeof(maplesu_publication_return_private) <= PAGE_SIZE, "private return control fits page");
     if (error) return error;
     error = msu_publication_entry_check(&descriptor);
     if (error) return error;
@@ -2283,6 +2383,7 @@ static int msu_publication_prepare_snapshot(struct msu_management_session *sessi
     publication->service = service;
     publication->epoch = session ? session->epoch : 0;
     publication->legacy = session && session->legacy_gateway;
+    publication->root = session && session->root;
     publication->target_module = target_module;
     target_module = NULL;
     publication->entry = descriptor.entry_address;
@@ -2350,10 +2451,6 @@ static int msu_publication_prepare_snapshot(struct msu_management_session *sessi
         .resume_address = publication->entry + 4,
         .schema = 1, .length = sizeof(*publication->control), .epoch = publication->epoch,
     };
-    _Static_assert(MAPLESU_PRIVATE_RETURN_CONTROL_OFFSET >= sizeof(maplesu_publication_control_v3),
-        "private return control follows public control");
-    _Static_assert(MAPLESU_PRIVATE_RETURN_CONTROL_OFFSET +
-        sizeof(maplesu_publication_return_private) <= PAGE_SIZE, "private return control fits page");
     *(maplesu_publication_return_private *)((u8 *)publication->control +
         MAPLESU_PRIVATE_RETURN_CONTROL_OFFSET) = (maplesu_publication_return_private) {
         .publication_id = publication->id,
@@ -2405,7 +2502,7 @@ static int msu_publication_prepare(struct msu_management_session *session,
     maplesu_publication_prepare_v3 descriptor;
     maplesu_publication_member_v3 *members;
     int error;
-    if (copy_from_user_nofault(&descriptor, (void __user *)(unsigned long)operation->data_user,
+    if (copy_from_user_nofault(&descriptor, msu_management_user_pointer(operation->data_user),
         sizeof(descriptor))) return -EFAULT;
     error = msu_publication_descriptor_check(&descriptor);
     if (error) return error;
@@ -2415,7 +2512,7 @@ static int msu_publication_prepare(struct msu_management_session *session,
     if (error) return error;
     members = vmalloc(descriptor.member_count * sizeof(*members));
     if (!members) return -ENOMEM;
-    if (copy_from_user_nofault(members, (void __user *)(unsigned long)descriptor.members_user,
+    if (copy_from_user_nofault(members, msu_management_user_pointer(descriptor.members_user),
         descriptor.member_count * sizeof(*members))) error = -EFAULT;
     else error = msu_publication_prepare_snapshot(session, NULL, &descriptor, members, response);
     vfree(members);
@@ -3275,7 +3372,31 @@ int msu_credential_profile_validate(const struct msu_credential_profile *profile
     return profile->selinux_domain[0] ? msu_credential_domain_supported() : 0;
 }
 
+static struct cred *msu_credential_prepare(bool bootstrap_root)
+{
+#ifdef MSU_BOOT_SDK_NATIVE
+    if (bootstrap_root) {
+        struct task_struct *init;
+        struct cred *prepared;
+        rcu_read_lock();
+        init = find_task_by_pid_ns(1, &init_pid_ns);
+        if (init) msu_dynamic_get_task_struct(init);
+        rcu_read_unlock();
+        if (!init) return ERR_PTR(-ESRCH);
+        /* The native constructor retains PID1's credential and creates its own
+         * LSM state. Never inherit the app SID or copy a prepared LSM blob. */
+        prepared = prepare_kernel_cred(init);
+        msu_dynamic_put_task_struct(init);
+        return prepared;
+    }
+#else
+    (void)bootstrap_root;
+#endif
+    return prepare_creds();
+}
+
 static int msu_credential_replace_profile(const struct msu_credential_profile *profile,
+    bool bootstrap_root,
     int (*validate)(void *context),
     int (*adopt)(void *context, const struct cred *before, const struct cred *after),
     void *context, u32 *effects)
@@ -3315,7 +3436,8 @@ static int msu_credential_replace_profile(const struct msu_credential_profile *p
         error = -EOPNOTSUPP;
         goto put_original;
     }
-    prepared = prepare_creds();
+    prepared = msu_credential_prepare(bootstrap_root);
+    if (IS_ERR(prepared)) { error = PTR_ERR(prepared); goto put_original; }
     if (!prepared) { error = -ENOMEM; goto put_original; }
     prepared_owned = true;
 #ifdef CONFIG_MULTIUSER
@@ -3341,7 +3463,10 @@ static int msu_credential_replace_profile(const struct msu_credential_profile *p
             groups->gid[i] = make_kgid(&init_user_ns, profile->groups[i]);
         groups_sort(groups);
         set_groups(prepared, groups);
-        put_group_info(groups);
+        /* set_groups retained groups for prepared; only our non-last local
+         * reference is released here. Native cred cleanup owns final free. */
+        _Generic(&groups->usage, refcount_t *: refcount_dec,
+                 atomic_t *: atomic_dec)(&groups->usage);
     }
 #endif
     if (profile->clear_securebits) MSU_DYN_FIELD(prepared, cred, securebits) = 0;
@@ -3362,6 +3487,12 @@ static int msu_credential_replace_profile(const struct msu_credential_profile *p
             strnlen(profile->selinux_domain, sizeof(profile->selinux_domain)));
         if (error) goto abort;
     }
+#ifdef MSU_BOOT_SDK_NATIVE
+    if (bootstrap_root) {
+        error = msu_native_root_prepare(prepared);
+        if (error) goto abort;
+    }
+#endif
     error = validate(context);
     if (error) goto abort;
     if (current != task || READ_ONCE(MSU_DYN_FIELD(current, task_struct, mm)) != mm || READ_ONCE(MSU_DYN_FIELD(current, task_struct, self_exec_id)) != exec_id ||
@@ -3403,10 +3534,10 @@ int msu_credential_replace_profile_current(const struct msu_credential_profile *
     if (!effects) return -EINVAL;
     *effects = 0;
     if (!adopt) return -EINVAL;
-    return msu_credential_replace_profile(profile, validate, adopt, context, effects);
+    return msu_credential_replace_profile(profile, false, validate, adopt, context, effects);
 }
 
-int msu_credential_replace_current(const maplesu_caps_v3 *caps,
+static int msu_credential_replace_current_mode(const maplesu_caps_v3 *caps, bool bootstrap_root,
     int (*validate)(void *context), void *context, u32 *effects)
 {
     struct msu_credential_profile profile = {0};
@@ -3427,7 +3558,13 @@ int msu_credential_replace_current(const maplesu_caps_v3 *caps,
         profile.replace_ids = profile.replace_groups = profile.clear_securebits = true;
     }
     profile.cap_write_mask = MSU_CRED_CAP_ALL;
-    return msu_credential_replace_profile(&profile, validate, NULL, context, effects);
+    return msu_credential_replace_profile(&profile, bootstrap_root, validate, NULL, context, effects);
+}
+
+int msu_credential_replace_current(const maplesu_caps_v3 *caps,
+    int (*validate)(void *context), void *context, u32 *effects)
+{
+    return msu_credential_replace_current_mode(caps, false, validate, context, effects);
 }
 
 int msu_management_validate_credentials(void *context)
@@ -3443,8 +3580,8 @@ static int msu_management_credentials(struct msu_management_session *session,
     const struct cred *previous;
     int error;
     if (!root && copy_from_user_nofault(&caps,
-        (void __user *)(unsigned long)operation->data_user, sizeof(caps))) return -EFAULT;
-    error = msu_credential_replace_current(root ? NULL : &caps,
+        msu_management_user_pointer(operation->data_user), sizeof(caps))) return -EFAULT;
+    error = msu_credential_replace_current_mode(root ? NULL : &caps, root,
         msu_management_validate_credentials, session, &response->metadata_length);
     if (response->metadata_length & MAPLESU_EFFECT_COMMITTED) {
         if (error || msu_dynamic_current_cred() != msu_dynamic_current_real_cred()) msu_management_retire(session);
@@ -3510,7 +3647,7 @@ static int msu_management_procattr(struct msu_management_session *session,
     if (error) goto out;
     before = msu_dynamic_get_current_cred();
     response->metadata_length |= MAPLESU_EFFECT_PROC_WRITE_ATTEMPTED;
-    written = vfs_write(file, (const char __user *)(unsigned long)operation->data_user,
+    written = vfs_write(file, (const char __user *)msu_management_user_pointer(operation->data_user),
         operation->length, &position);
     observed = msu_dynamic_get_current_cred();
     if (observed != before || msu_dynamic_current_real_cred() != before)
@@ -3570,7 +3707,7 @@ static int msu_management_deployment(const maplesu_management_v3 *operation,
     output.schema = retained.schema;
     output.bytes = sizeof(output);
     memcpy(output.name, retained.name, sizeof(output.name));
-    if (copy_to_user_nofault((void __user *)(unsigned long)operation->data_user,
+    if (copy_to_user_nofault(msu_management_user_pointer(operation->data_user),
             &output, sizeof(output))) return -EFAULT;
     response->result = sizeof(output);
     return 0;
@@ -3599,7 +3736,7 @@ static int msu_management_su_runtime(const maplesu_management_v3 *operation,
     if (error > 0 || error < -4095 || native.status != error ||
         native.schema != MAPLESU_SU_RUNTIME_STATUS_SCHEMA || native.bytes != sizeof(output)) return -EIO;
     memcpy(&output, &native, sizeof(output));
-    if (copy_to_user_nofault((void __user *)(unsigned long)operation->data_user,
+    if (copy_to_user_nofault(msu_management_user_pointer(operation->data_user),
             &output, sizeof(output))) return error ? error : -EFAULT;
     response->result = sizeof(output);
     return error;
@@ -3611,12 +3748,12 @@ static int msu_management_installation(const maplesu_management_v3 *operation,
     maplesu_installation_state_v3 value;
     int error;
     if (operation->address != MAPLESU_INSTALLATION_READ &&
-        copy_from_user_nofault(&value, (void __user *)(unsigned long)operation->data_user,
+        copy_from_user_nofault(&value, msu_management_user_pointer(operation->data_user),
             sizeof(value))) return -EFAULT;
     error = msu_installation_management(operation->address, &value, &response->metadata_length);
     if (error) return error;
     if (operation->address == MAPLESU_INSTALLATION_READ) {
-        if (copy_to_user_nofault((void __user *)(unsigned long)operation->data_user,
+        if (copy_to_user_nofault(msu_management_user_pointer(operation->data_user),
             &value, sizeof(value))) return -EFAULT;
         response->result = sizeof(value);
     }
@@ -3654,7 +3791,7 @@ static int msu_management_runtime_uid_readback(struct msu_management_session *se
     u32 i;
     int error;
     if (copy_from_user_nofault(&descriptor,
-        (void __user *)(unsigned long)operation->data_user, sizeof(descriptor))) return -EFAULT;
+        msu_management_user_pointer(operation->data_user), sizeof(descriptor))) return -EFAULT;
     if (descriptor.reserved || descriptor.capacity > MAPLESU_UID_SNAPSHOT_MAX_RECORDS) return -EINVAL;
     bytes = sizeof(metadata) + (size_t)descriptor.capacity * sizeof(*records);
     if (!msu_management_user_range(descriptor.destination_user, bytes)) return -EINVAL;
@@ -3696,7 +3833,7 @@ static int msu_management_runtime_uid_readback(struct msu_management_session *se
     }
     error = msu_management_check(session);
     if (error) goto out;
-    if (copy_to_user_nofault((void __user *)(unsigned long)descriptor.destination_user,
+    if (copy_to_user_nofault(msu_management_user_pointer(descriptor.destination_user),
         buffer, bytes)) {
         error = -EFAULT;
         goto out;
@@ -3885,6 +4022,10 @@ void msu_management_dispatch(const maplesu_request_owner_v3 *request,
     if (request->expected_epoch != session->epoch) { error = -ESTALE; goto out; }
     error = msu_management_check(session);
     if (error) goto out;
+    if (session->root && !msu_management_root_operation(request->command, operation)) {
+        error = -EPERM;
+        goto out;
+    }
     if (session->helper && request->command != MAPLESU_REQUEST_CRED_ROOT &&
         request->command != MAPLESU_REQUEST_TASK_STATE &&
         request->command != MAPLESU_REQUEST_CRED_PROCATTR &&
@@ -3932,7 +4073,7 @@ void msu_management_dispatch(const maplesu_request_owner_v3 *request,
             (u32)operation->address, (u32)operation->handle,
             (u32)operation->flags, operation->reserved, &fixed);
         else fixed.native_errno = error < 0 && error >= -4095 ? -error : 0;
-        if (copy_to_user_nofault((void __user *)(unsigned long)operation->data_user,
+        if (copy_to_user_nofault(msu_management_user_pointer(operation->data_user),
                 &fixed, sizeof(fixed))) {
             if (!error) error = -EFAULT;
         } else {

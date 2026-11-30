@@ -4,18 +4,32 @@
 #include "../maplesu/compat/su_auth_legacy_abi.h"
 #include "closure_fork_pipe.h"
 #include "maplesu_request_private.h"
+#include "maplesu_storage_worker_private.h"
+#include "maplesu_operation_wait_private.h"
 #include "../module/su_redirect_tu/su_auth_result_private.h"
 #include "../module/su_redirect_tu/su_uid_profile_private.h"
 #include <cerrno>
 #include <sys/wait.h>
 #include <utility>
 
-extern "C" void __set_current_module_root_key_hd04aBTnbSZlTRP7S4mQpIeVvr2ssGjW(const char*);
+namespace {
+pid_t wait_su_worker(pid_t child, int& status, int& error_number) {
+    const auto reaped = maplesu::deadline::wait_child(child, &status);
+    error_number = reaped < 0 ? errno : 0;
+    if (reaped < 0 && error_number == ETIMEDOUT) {
+        (void)kill(child, SIGKILL);
+        if (waitpid(child, &status, WNOHANG) == child) return child;
+    }
+    errno = error_number;
+    return reaped;
+}
+}
+
 namespace default_modules::module_root {
 KModErr set_current_root(bool);
 }
 namespace maplesu::sdk {
-KModErr get_su_auth_list_with_cb(const char*, void (*)(const su_auth_item*));
+KModErr get_su_auth_list_with_cb(void (*)(const su_auth_item*));
 }
 
 namespace skroot_env {
@@ -30,24 +44,24 @@ void forward_legacy_su_item(const maplesu::sdk::su_auth_item* item) {
 }
 }  // namespace
 
-KModErr get_su_auth_list_with_cb(const char* root_key, void (*callback)(const su_auth_item*)) {
+KModErr get_su_auth_list_with_cb(void (*callback)(const su_auth_item*)) {
     const auto previous = legacy_su_callback;
     legacy_su_callback = callback;
-    const KModErr error = maplesu::sdk::get_su_auth_list_with_cb(root_key, forward_legacy_su_item);
+    const KModErr error = maplesu::sdk::get_su_auth_list_with_cb(forward_legacy_su_item);
     legacy_su_callback = previous;
     return error;
 }
 
-KModErr add_su_auth_list(const char* root_key, const char* app_package_name) {
-    return maplesu::sdk::add_su_auth_list(root_key, app_package_name);
+KModErr add_su_auth_list(const char* app_package_name) {
+    return maplesu::sdk::add_su_auth_list(app_package_name);
 }
 
-KModErr remove_su_auth_list(const char* root_key, const char* app_package_name) {
-    return maplesu::sdk::remove_su_auth_list(root_key, app_package_name);
+KModErr remove_su_auth_list(const char* app_package_name) {
+    return maplesu::sdk::remove_su_auth_list(app_package_name);
 }
 
-KModErr clear_su_auth_list(const char* root_key) {
-    return maplesu::sdk::clear_su_auth_list(root_key);
+KModErr clear_su_auth_list() {
+    return maplesu::sdk::clear_su_auth_list();
 }
 }  // namespace skroot_env
 namespace default_modules::module_su_redirect {
@@ -98,19 +112,20 @@ static KModErr unsafe_get_su_auth_list(std::vector<su_auth_item>& out) {
 
 // Runs the fork/pipe exchange and fills the record vector.
 template<class Item, class Reader> static KModErr read_su_auth_over_pipe(
-    const char* root_key, std::vector<Item>& items, Reader read_items) {
+    std::vector<Item>& items, Reader read_items) {
+    const auto admission = kernel_module::maplesu_request_worker_admission();
+    if (is_failed(admission)) return admission;
     fork_pipe_info pipe;
     KModErr err = KModErr::OK;
     if (fork_pipe_child_process(pipe)) {
-        // A session belongs to this worker. Never inherit a caller's mode or
-        // reinterpret an explicit malformed Key as ManagerOwner authentication.
-        KModErr child_err = kernel_module::maplesu_request_set_auth_mode(root_key
-            ? kernel_module::RequestAuthMode::LegacyKey : kernel_module::RequestAuthMode::ManagerOwner);
-        if (root_key) __set_current_module_root_key_hd04aBTnbSZlTRP7S4mQpIeVvr2ssGjW(root_key);
-        if (is_ok(child_err)) child_err = default_modules::module_root::set_current_root(true);
+        // Preserve the explicitly selected protocol. WorkerScope opens only this child's session.
+        maplesu::storage::WorkerScope worker;
+        KModErr child_err = worker.root();
         if (child_err == KModErr::OK)
             child_err = read_items(items);
         std::vector<uint8_t> bytes = to_bytes_memcpy(items);
+        const auto closed = worker.close_checked();
+        if (is_ok(child_err) && is_failed(closed)) child_err = closed;
         const bool sent = write_errcode_from_child(pipe, child_err) &&
             write_transfer_data_from_child(pipe, bytes);
         pipe.close_all();
@@ -124,8 +139,8 @@ template<class Item, class Reader> static KModErr read_su_auth_over_pipe(
         err = KModErr::ERR_READ_CHILD_DATA;
     pipe.close_all();
     int status = 0;
-    pid_t reaped;
-    do { reaped = waitpid(pipe.child_pid, &status, 0); } while (reaped < 0 && errno == EINTR);
+    int wait_errno = 0;
+    const auto reaped = wait_su_worker(pipe.child_pid, status, wait_errno);
     if (err == KModErr::OK &&
         (reaped != pipe.child_pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0))
         err = KModErr::ERR_READ_CHILD_ERRCODE;
@@ -134,17 +149,10 @@ template<class Item, class Reader> static KModErr read_su_auth_over_pipe(
 
 // Reads the whole list in a forked child, transfers the records through the
 // pipe and reports every item to the caller after the child has been reaped.
-KModErr get_su_auth_list_with_cb(const char* root_key, void (*cb)(const su_auth_item*)) {
-    if (root_key == nullptr)
-        return KModErr::ERR_MODULE_ROOT_KEY;
-    const size_t length = strnlen(root_key, 1024);
-    if (length < 16 || length >= 1024)
-        return KModErr::ERR_MODULE_ROOT_KEY;
-    char key_snapshot[1024] = {};
-    std::memcpy(key_snapshot, root_key, length);
-    __set_current_module_root_key_hd04aBTnbSZlTRP7S4mQpIeVvr2ssGjW(key_snapshot);
+KModErr get_su_auth_list_with_cb(void (*cb)(const su_auth_item*)) {
+    if (!cb) return KModErr::ERR_MODULE_PARAM;
     std::vector<su_auth_item> items;
-    KModErr err = read_su_auth_over_pipe(key_snapshot, items, unsafe_get_su_auth_list);
+    KModErr err = read_su_auth_over_pipe(items, unsafe_get_su_auth_list);
     if (err != KModErr::OK)
         return err;
     for (const su_auth_item& item : items)
@@ -152,50 +160,35 @@ KModErr get_su_auth_list_with_cb(const char* root_key, void (*cb)(const su_auth_
     return KModErr::OK;
 }
 
-KModErr add_su_auth_list(const char* root_key, const char* app_package_name) {
+KModErr add_su_auth_list(const char* app_package_name) {
     maplesu::su_auth::ResultV1 result(app_package_name ? maplesu::su_auth::Operation::Add : maplesu::su_auth::Operation::Refresh);
-    return maplesu::su_auth::add(root_key, app_package_name, result);
+    return maplesu::su_auth::add(app_package_name, result);
 }
-KModErr remove_su_auth_list(const char* root_key, const char* app_package_name) {
+KModErr remove_su_auth_list(const char* app_package_name) {
     maplesu::su_auth::ResultV1 result(maplesu::su_auth::Operation::Remove);
-    return maplesu::su_auth::remove(root_key, app_package_name, result);
+    return maplesu::su_auth::remove(app_package_name, result);
 }
-KModErr clear_su_auth_list(const char* root_key) {
+KModErr clear_su_auth_list() {
     maplesu::su_auth::ResultV1 result(maplesu::su_auth::Operation::Clear);
-    return maplesu::su_auth::clear(root_key, result);
+    return maplesu::su_auth::clear(result);
 }
 }  // namespace maplesu::sdk
 
 namespace maplesu::su_auth {
 namespace {
-KModErr mutate(const char* root_key, const char* package, Operation operation, ResultV1& result,
+KModErr mutate(const char* package, Operation operation, ResultV1& result,
                const uint32_t* full_uid = nullptr) {
     result = ResultV1(operation);
     if (operation == Operation::Remove && !package)
         return fail(result, KModErr::ERR_MODULE_PARAM, Phase::EntryValidate);
     if (full_uid && (!package || !*package))
         return fail(result, KModErr::ERR_MODULE_PARAM, Phase::EntryValidate);
-    const bool owner = root_key == nullptr;
-    // Owner only synchronizes the existing durable full-UID authority. Package
-    // mutations/clear remain on the legacy API and never create another table.
-    if (owner && !full_uid && operation != Operation::Refresh)
-        return fail(result, KModErr::ERR_MODULE_PARAM, Phase::EntryValidate);
-    char key_snapshot[1024] = {};
-    if (!owner) {
-        const size_t length = strnlen(root_key, sizeof(key_snapshot));
-        if (length < 16 || length >= sizeof(key_snapshot))
-            return fail(result, KModErr::ERR_MODULE_ROOT_KEY, Phase::EntryValidate);
-        std::memcpy(key_snapshot, root_key, length);
-        __set_current_module_root_key_hd04aBTnbSZlTRP7S4mQpIeVvr2ssGjW(key_snapshot);
-    }
+    const auto admission = kernel_module::maplesu_request_worker_admission();
+    if (is_failed(admission)) return fail(result, admission, Phase::EntryRoot);
     maplesu::sdk::fork_pipe_info pipe;
     if (maplesu::sdk::fork_pipe_child_process(pipe)) {
-        // Other parent threads may publish a different key before fork. Rebind
-        // this call's copied identity after the existing atfork lock is released.
-        auto error = kernel_module::maplesu_request_set_auth_mode(owner
-            ? kernel_module::RequestAuthMode::ManagerOwner : kernel_module::RequestAuthMode::LegacyKey);
-        if (!owner) __set_current_module_root_key_hd04aBTnbSZlTRP7S4mQpIeVvr2ssGjW(key_snapshot);
-        if (is_ok(error)) error = default_modules::module_root::set_current_root(true);
+        maplesu::storage::WorkerScope worker;
+        auto error = worker.root();
         if (is_failed(error)) fail(result, error, Phase::EntryRoot);
         else if (full_uid)
             error = detail::transact_set_uid_profile(*full_uid, package, operation == Operation::Add, result);
@@ -203,6 +196,8 @@ KModErr mutate(const char* root_key, const char* package, Operation operation, R
             error = detail::transact_add(package, result);
         else if (operation == Operation::Remove) error = detail::transact_remove(package, result);
         else error = detail::transact_clear(result);
+        const auto closed = worker.close_checked();
+        if (is_ok(error) && is_failed(closed)) error = fail(result, closed, Phase::EntryRoot);
         finish(result, error);
         const bool sent = maplesu::sdk::write_transfer_data_from_child(pipe, wire::encode(result));
         pipe.close_all();
@@ -229,9 +224,8 @@ KModErr mutate(const char* root_key, const char* package, Operation operation, R
     // blocked on a pipe that the parent has stopped reading.
     pipe.close_all();
     int status = 0;
-    pid_t reaped;
-    do { reaped = waitpid(pipe.child_pid, &status, 0); } while (reaped < 0 && errno == EINTR);
-    const int wait_errno = reaped < 0 ? errno : 0;
+    int wait_errno = 0;
+    const auto reaped = wait_su_worker(pipe.child_pid, status, wait_errno);
     const bool completed = reaped == pipe.child_pid;
     if (completed) {
         result.childWaitStatus = status;
@@ -248,18 +242,18 @@ KModErr mutate(const char* root_key, const char* package, Operation operation, R
     return finish(result, error);
 }
 }
-KModErr add(const char* root_key, const char* package, ResultV1& result) {
-    return mutate(root_key, package, package ? Operation::Add : Operation::Refresh, result);
+KModErr add(const char* package, ResultV1& result) {
+    return mutate(package, package ? Operation::Add : Operation::Refresh, result);
 }
-KModErr remove(const char* root_key, const char* package, ResultV1& result) {
-    return mutate(root_key, package, Operation::Remove, result);
+KModErr remove(const char* package, ResultV1& result) {
+    return mutate(package, Operation::Remove, result);
 }
-KModErr clear(const char* root_key, ResultV1& result) {
-    return mutate(root_key, nullptr, Operation::Clear, result);
+KModErr clear(ResultV1& result) {
+    return mutate(nullptr, Operation::Clear, result);
 }
-KModErr set_uid_profile(const char* root_key, uint32_t uid, const char* package,
+KModErr set_uid_profile(uint32_t uid, const char* package,
                        bool allow, ResultV1& result) {
-    return mutate(root_key, package, allow ? Operation::Add : Operation::Remove, result, &uid);
+    return mutate(package, allow ? Operation::Add : Operation::Remove, result, &uid);
 }
 
 namespace {
@@ -273,26 +267,148 @@ KModErr read_uid_profiles(std::vector<UidProfileV1>& profiles) {
     return error;
 }
 }
-KModErr get_uid_profiles_with_cb(const char* root_key, void (*callback)(const UidProfileV1*)) {
-    if (!callback) return KModErr::ERR_MODULE_PARAM;
-    char key_snapshot[1024] = {};
-    if (root_key) {
-        const size_t length = strnlen(root_key, sizeof(key_snapshot));
-        if (length < 16 || length >= sizeof(key_snapshot)) return KModErr::ERR_MODULE_ROOT_KEY;
-        std::memcpy(key_snapshot, root_key, length);
-        __set_current_module_root_key_hd04aBTnbSZlTRP7S4mQpIeVvr2ssGjW(key_snapshot);
+KModErr get_uid_profiles_with_cb(void (*callback)(const UidProfileV1*)) {
+    ReadResultV1 result;
+    return get_uid_profiles_with_cb(callback, result);
+}
+namespace {
+KModErr read_failure(ReadResultV1& result, KModErr error, ReadPhase phase, int error_number) {
+    if (!result.resultCode) {
+        result.resultCode = to_num(error);
+        result.primaryPhase = static_cast<uint32_t>(phase);
+        result.primaryErrno = error_number;
     }
+    return static_cast<KModErr>(static_cast<ssize_t>(result.resultCode));
+}
+void read_management(UidReadbackV1& output, const kernel_module::RequestManagementReply& reply) {
+    output.managementStatus = reply.status;
+    output.managementEffects = reply.effects;
+    output.managementResult = reply.result;
+    output.managementCommand = reply.command;
+    output.managementCompleted = reply.completed;
+    output.managementHasHandle = reply.handle != 0;
+}
+void read_diagnostic(ReadResultV1& result) {
+    const auto diagnostic = kernel_module::maplesu_request_uid_readback_diagnostic();
+    auto& output = result.readback;
+    output.code = diagnostic.errorCode;
+    output.systemErrno = diagnostic.systemErrno;
+    output.phase = static_cast<uint32_t>(diagnostic.phase);
+    output.capabilities = diagnostic.capabilities;
+    output.revision = diagnostic.revision;
+    output.count = diagnostic.count;
+    output.schema = diagnostic.schema;
+    // Package validation can fail after a successful typed READ. Root may
+    // also fail before that READ; keep the actual pre-CLOSE reply in both cases.
+    read_management(output, output.phase ? diagnostic.reply : kernel_module::maplesu_request_management_reply());
+}
+}
+KModErr get_uid_profiles_with_cb(void (*callback)(const UidProfileV1*), ReadResultV1& result) {
+    result = {};
+    const int original_errno = errno;
+    result.authMode = static_cast<uint32_t>(kernel_module::maplesu_request_auth_mode(
+        kernel_module::maplesu_request_auth_state()));
+    const auto selected_mode = result.authMode;
+    if (!callback) {
+        errno = EINVAL;
+        return read_failure(result, KModErr::ERR_MODULE_PARAM, ReadPhase::Validate, errno);
+    }
+    errno = 0;
+    const auto admission = kernel_module::maplesu_request_worker_admission();
+    if (is_failed(admission)) return read_failure(result, admission, ReadPhase::Admission, errno);
+    maplesu::sdk::fork_pipe_info pipe;
+    if (maplesu::sdk::fork_pipe_child_process(pipe)) {
+        result.flags = kReadResultAvailable;
+        maplesu::storage::WorkerScope worker;
+        errno = 0;
+        const auto rooted = worker.root();
+        result.root = {to_num(rooted), is_failed(rooted) ? errno : 0, 1};
+        if (is_failed(rooted)) read_failure(result, rooted, ReadPhase::Root, errno);
+        std::vector<UidProfileV1> profiles;
+        if (is_ok(rooted)) {
+            errno = 0;
+            KModErr read;
+            try { read = read_uid_profiles(profiles); }
+            catch (const std::bad_alloc&) { errno = ENOMEM; read = KModErr::ERR_NO_MEM; }
+            if (is_ok(read) && profiles.size() > MAPLESU_UID_SNAPSHOT_MAX_RECORDS) {
+                errno = EOVERFLOW;
+                read = KModErr::ERR_READ_CHILD_DATA;
+            }
+            result.read = {to_num(read), is_failed(read) ? errno : 0, 1};
+            if (is_failed(read)) {
+                read_failure(result, read, ReadPhase::Read, errno);
+                profiles.clear();
+            }
+        }
+        read_diagnostic(result);
+        errno = 0;
+        const auto closed = worker.close_checked();
+        result.close = {to_num(closed), is_failed(closed) ? errno : 0, 1};
+        if (is_failed(closed)) read_failure(result, closed, ReadPhase::Close, errno);
+        result.recordCount = static_cast<uint32_t>(profiles.size());
+        const bool sent = maplesu::sdk::write_transfer_data_from_child(pipe, read_wire::encode(result)) &&
+            maplesu::sdk::write_transfer_data_from_child(pipe, maplesu::sdk::to_bytes_memcpy(profiles));
+        pipe.close_all();
+        _exit(sent ? 0 : 1);
+    }
+    if (pipe.child_pid <= 0) {
+        result.transportStatus = static_cast<uint32_t>(Transport::ForkFailed);
+        return read_failure(result, KModErr::ERR_READ_CHILD_ERRCODE, ReadPhase::Fork, errno);
+    }
+    std::array<uint8_t, kReadResultBytes> frame{};
+    const auto receipt = maplesu::sdk::read_fixed_transfer_data_from_child(pipe, frame.data(), frame.size());
+    const bool available = receipt.status == maplesu::sdk::FixedTransferStatus::Complete &&
+        read_wire::decode(frame.data(), frame.size(), result);
     std::vector<UidProfileV1> profiles;
-    const auto error = maplesu::sdk::read_su_auth_over_pipe(root_key ? key_snapshot : nullptr,
-        profiles, read_uid_profiles);
-    if (is_failed(error)) return error;
-    // Validate the complete fixed-record array before publishing any callback.
-    for (const auto& profile : profiles) {
-        if (!profile.uid || profile.uid > uint32_t(INT32_MAX) || profile.allow > 1 || !profile.package[0] ||
-            strnlen(profile.package, sizeof(profile.package)) == sizeof(profile.package))
-            return KModErr::ERR_READ_CHILD_DATA;
+    if (!available || result.recordCount > MAPLESU_UID_SNAPSHOT_MAX_RECORDS) {
+        result = {};
+        result.authMode = selected_mode;
+        result.transportStatus = static_cast<uint32_t>(
+            receipt.status == maplesu::sdk::FixedTransferStatus::Truncated ? Transport::Truncated :
+            receipt.status == maplesu::sdk::FixedTransferStatus::IoError ? Transport::ReadError : Transport::FrameInvalid);
+        read_failure(result, KModErr::ERR_READ_CHILD_ERRCODE, ReadPhase::Transfer, receipt.systemErrno);
+    } else {
+        try { profiles.resize(result.recordCount); }
+        catch (const std::bad_alloc&) {
+            result.transportStatus = static_cast<uint32_t>(Transport::ReadError);
+            result.transportErrno = ENOMEM;
+            read_failure(result, KModErr::ERR_NO_MEM, ReadPhase::Records, ENOMEM);
+        }
+        if (profiles.size() == result.recordCount) {
+            const auto records = maplesu::sdk::read_fixed_transfer_data_from_child(pipe, profiles.data(),
+                profiles.size() * sizeof(UidProfileV1));
+            result.transportStatus = static_cast<uint32_t>(records.status == maplesu::sdk::FixedTransferStatus::Complete
+                ? Transport::Complete : records.status == maplesu::sdk::FixedTransferStatus::Truncated
+                ? Transport::Truncated : records.status == maplesu::sdk::FixedTransferStatus::IoError
+                ? Transport::ReadError : Transport::FrameInvalid);
+            result.transportErrno = records.systemErrno;
+            if (records.status != maplesu::sdk::FixedTransferStatus::Complete)
+                read_failure(result, KModErr::ERR_READ_CHILD_DATA, ReadPhase::Transfer, records.systemErrno);
+        }
     }
-    for (const auto& profile : profiles) callback(&profile);
-    return KModErr::OK;
+    pipe.close_all();
+    int status = 0, wait_errno = 0;
+    const auto reaped = wait_su_worker(pipe.child_pid, status, wait_errno);
+    if (reaped == pipe.child_pid) {
+        result.childWaitStatus = status;
+        result.childWaitStatusValid = 1;
+    }
+    if (wait_errno || reaped != pipe.child_pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
+        result.transportStatus = static_cast<uint32_t>(!wait_errno && reaped == pipe.child_pid
+            ? Transport::ChildFailed : Transport::WaitFailed);
+        result.transportErrno = wait_errno;
+        read_failure(result, KModErr::ERR_READ_CHILD_ERRCODE, ReadPhase::Wait, wait_errno);
+    }
+    // Adopt no partial list, even when a valid child receipt preceded bad bytes.
+    if (!result.resultCode) for (const auto& profile : profiles) {
+        if (!profile.uid || profile.uid > uint32_t(INT32_MAX) || profile.allow > 1 || !profile.package[0] ||
+            strnlen(profile.package, sizeof(profile.package)) == sizeof(profile.package)) {
+            read_failure(result, KModErr::ERR_READ_CHILD_DATA, ReadPhase::Records, EBADMSG);
+            break;
+        }
+    }
+    if (!result.resultCode) for (const auto& profile : profiles) callback(&profile);
+    errno = result.resultCode ? result.primaryErrno : original_errno;
+    return static_cast<KModErr>(static_cast<ssize_t>(result.resultCode));
 }
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -22,17 +23,30 @@ import dev.maplesu.manager.runtime.ultra.UltraEnvFacts
 import dev.maplesu.manager.runtime.ultra.UltraEnvUpgrade
 import dev.maplesu.manager.runtime.ultra.UltraEnvObservation
 import dev.maplesu.manager.runtime.ultra.UltraEnvironmentVersion
+import dev.maplesu.manager.runtime.ultra.UltraRuntimeClient
+import dev.maplesu.manager.runtime.ultra.UltraLegacyCredential
+import dev.maplesu.manager.runtime.ultra.UltraInstalledIdentityProbe
+import dev.maplesu.manager.runtime.ultra.InstalledIdentity
+import dev.maplesu.manager.runtime.ultra.Source
+import dev.maplesu.manager.workmode.ModeActivation
 import dev.maplesu.manager.workmode.ModeRuntime
 import dev.maplesu.manager.workmode.WorkMode
+import dev.maplesu.manager.runtime.BoundedPageRead
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
+
+/** A completed read updates display identity only within the same observation scope. */
+internal fun mergeCompletedReadback(facts: UltraEnvFacts?, scope: String?, identity: InstalledIdentity?): UltraEnvFacts? {
+    if (facts == null || scope == null || facts.observationScope != scope || identity?.source != Source.Readback) return null
+    return facts.copy(installedBuildId = identity.buildId, installedHelperSha256 = identity.helperSha256,
+        identityKnown = true)
+}
 
 /**
  * 首页的「MapleSU_Ultra 工作环境」状态：版本号与更新提示（一份状态，两套皮肤）。
@@ -47,16 +61,26 @@ class UltraEnvironmentUpdatePanel internal constructor(
 ) {
     private var observation = last?.takeIf { it.scope == UltraEnvironmentUpgrade.observationScope(context) }
 
-    /** 已换算的 MapleSU_Ultra 版本号；还没读到时为 null。 */
-    var version by mutableStateOf(observation?.version)
-        private set
+    private var versionActivation = ModeRuntime.activation
+    private var installedVersion by mutableStateOf(lastVersion
+        ?.takeIf { it.first === versionActivation }?.second)
+
+    /** The last actual SDK version is display data, independent of upgrade identity. */
+    val version: String?
+        get() = installedVersion.takeIf {
+            ModeRuntime.active != WorkMode.KSU && versionActivation === ModeRuntime.activation &&
+                UltraEnvironmentProbe.currentSnapshot().state != UltraEnvironmentProbe.State.NotInstalled
+        }
 
     var busy by mutableStateOf(UltraEnvironmentUpgrade.inProgress)
         private set
 
+    var checking by mutableStateOf(false)
+        private set
+
     private var decided by mutableStateOf(observation?.upgrade ?: UltraEnvUpgrade.None)
 
-    var readUnknown by mutableStateOf(observation?.readUnknown ?: true)
+    var readUnknown by mutableStateOf(true)
         private set
 
     /** 由首页按 §2.1 与切换事务给出；不允许时不提示更新、也不执行。 */
@@ -70,10 +94,43 @@ class UltraEnvironmentUpdatePanel internal constructor(
         }
 
     private var reading: Job? = null
+    private var upgrading: Job? = null
     private var foreground = false
     private var readGeneration = 0L
+    private var latestFacts: UltraEnvFacts? = null
+    private var operationRevision = UltraEnvironmentUpgrade.operationFlow.value.completedRevision
 
-    internal fun resume() { foreground = true; refresh() }
+    internal fun environmentChanged() {
+        if (ModeRuntime.active == WorkMode.KSU || versionActivation !== ModeRuntime.activation ||
+            UltraEnvironmentProbe.currentSnapshot().state == UltraEnvironmentProbe.State.NotInstalled) {
+            installedVersion = null
+            lastVersion = null
+            versionActivation = ModeRuntime.activation
+        }
+    }
+
+    internal fun resume() { environmentChanged(); foreground = true; refresh() }
+
+    internal fun operationChanged(operation: UltraEnvironmentUpgrade.OperationState) {
+        val completed = operation.completedRevision != operationRevision
+        if (operation.inProgress || completed) {
+            readGeneration++
+            readRequests.incrementAndGet()
+            reading?.cancel()
+            reading = null
+        }
+        if (completed) {
+            observationRead.invalidate()
+            latestFacts = null
+            observation = null
+            last = null
+            decided = UltraEnvUpgrade.None
+            readUnknown = true
+        }
+        operationRevision = operation.completedRevision
+        busy = operation.inProgress || upgrading?.isActive == true
+        if (!busy && foreground) refresh()
+    }
 
     internal fun pause() {
         foreground = false
@@ -83,70 +140,151 @@ class UltraEnvironmentUpdatePanel internal constructor(
     }
 
     fun refresh() {
-        if (reading?.isActive == true) return
+        environmentChanged()
+        if (!foreground || checking || reading?.isActive == true || ModeRuntime.active == WorkMode.KSU) return
+        busy = UltraEnvironmentUpgrade.inProgress || upgrading?.isActive == true
+        if (busy) return
         val generation = ++readGeneration
         val request = readRequests.incrementAndGet()
+        val activation = ModeRuntime.activation
+        readUnknown = true
         reading = scope.launch {
-            // Cold startup may own the SDK channel before the first version read.
-            // Retry only a missing label, while this home page remains in the foreground.
-            for (retryDelay in longArrayOf(0L, 1_000L, 2_000L, 4_000L, 8_000L)) {
-                if (retryDelay > 0) {
-                    if (version != null || !foreground || ModeRuntime.active != WorkMode.LITE) break
-                    delay(retryDelay)
-                    if (!foreground || ModeRuntime.active != WorkMode.LITE) break
+            try {
+                val (readVersion, facts) = readCurrentObservation()
+                if (generation != readGeneration || request != readRequests.get() || !foreground ||
+                    ModeRuntime.activation !== activation || ModeRuntime.active == WorkMode.KSU) return@launch
+                environmentChanged()
+                if (readVersion != null && UltraEnvironmentProbe.currentSnapshot().state != UltraEnvironmentProbe.State.NotInstalled) {
+                    installedVersion = readVersion
+                    lastVersion = activation to readVersion
                 }
-                val facts = withContext(Dispatchers.IO) {
-                    try {
-                        UltraEnvironmentUpgrade.readFacts(context)
-                    } catch (error: Exception) {
-                        if (error is CancellationException) throw error
-                        null
-                    }
-                }
-                if (generation != readGeneration || request != readRequests.get() || !foreground) return@launch
-                if (facts != null) apply(facts)
+                if (facts != null) apply(facts) else readUnknown = true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                readUnknown = true
+                logReadFailure(error)
             }
         }
+    }
+
+    /** One bounded, shared read; lifecycle and operation events request subsequent observations. */
+    private suspend fun readCurrentObservation(): Pair<String?, UltraEnvFacts?> =
+        observationRead.read(ModeRuntime.activation to UltraEnvironmentUpgrade.observationScope(context)) {
+            if (ModeRuntime.active == WorkMode.LITE) {
+                val facts = UltraEnvironmentUpgrade.readFacts(context)
+                facts.installedVersion to facts
+            } else {
+                readInstalledVersion() to null
+            }
+        }
+
+    private fun logReadFailure(error: Exception) {
+        android.util.Log.w("MapleSUUltraEnvironment", dev.maplesu.manager.runtime.ultra.UltraSdkLogging.redact(
+            "environment observation failed: ${error.javaClass.simpleName}: ${error.message}"))
+    }
+
+    private fun readInstalledVersion(): String? {
+        if (UltraEnvironmentProbe.currentSnapshot().state == UltraEnvironmentProbe.State.NotInstalled) return null
+        return try {
+            val base = UltraRuntimeClient()
+            val legacy = if (UltraEnvironmentProbe.currentSnapshot().managerOwnerIdentity == null)
+                UltraLegacyCredential.read(context) else null
+            val client = if (legacy == null) base else base.withLegacyCredential(legacy)
+            client.installedEnvironmentVersion().takeIf { it.succeeded }?.string("version")
+                ?.let(UltraEnvironmentVersion::displayOf)
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            null
+        }
+    }
+
+    /** A manual check reads current facts before offering the existing upgrade confirmation. */
+    fun checkForUpgrade(onChecked: (UltraEnvUpgrade) -> Unit) {
+        if (!foreground || busy || UltraEnvironmentUpgrade.inProgress || checking || !allowed || ModeRuntime.active != WorkMode.LITE) return
+        reading?.cancel()
+        val generation = ++readGeneration
+        val request = readRequests.incrementAndGet()
+        val activation = ModeRuntime.activation
+        checking = true
+        readUnknown = true
+        reading = scope.launch {
+            try {
+                val facts = try {
+                    readCurrentObservation().second
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    logReadFailure(error)
+                    null
+                }
+                if (generation != readGeneration || request != readRequests.get() || !foreground ||
+                    ModeRuntime.activation !== activation || ModeRuntime.active != WorkMode.LITE || !allowed) return@launch
+                if (facts != null) apply(facts)
+                val current = upgrade
+                if (facts == null || facts.readUnknown || readUnknown) {
+                    toast(R.string.ultra_env_update_check_failed)
+                    return@launch
+                }
+                if (current is UltraEnvUpgrade.None) toast(R.string.ultra_env_update_check_none)
+                onChecked(current)
+            } finally {
+                checking = false
+            }
+        }
+    }
+
+    internal fun readbackCompleted() {
+        if (!foreground || busy || checking || readUnknown || reading?.isActive == true) return
+        val facts = mergeCompletedReadback(latestFacts, UltraEnvironmentUpgrade.observationScope(context),
+            UltraInstalledIdentityProbe.completedReadback(context)) ?: return
+        apply(facts)
     }
 
     fun startUpgrade() {
         // Available（同版本新构建）与 Unverified（身份读不到 → 重装写身份）都能点；
         // 真正写不写由 UltraEnvironmentUpgrade 再核一次事实，这里只是入口。
-        if (busy || !allowed || !UltraEnvironmentUpgrade.upgradeAllowed(decided)) return
+        if (busy || !allowed) return
         reading?.cancel()
         reading = null
         readGeneration++
         readRequests.incrementAndGet()
         observation = null
+        latestFacts = null
         last = null
         readUnknown = true
         busy = true
-        scope.launch {
-            // 离开首页也要让结果落地：标记的撤回必须执行完。
-            val result = withContext(Dispatchers.IO + NonCancellable) {
-                runCatching { UltraEnvironmentUpgrade.upgrade(context) }
-                    .getOrDefault(UltraEnvironmentUpgrade.Result.FAILED)
-            }
-            busy = false
-            when (result) {
-                UltraEnvironmentUpgrade.Result.SUBMITTED -> Unit
-                UltraEnvironmentUpgrade.Result.FAILED -> {
-                    val reason = UltraEnvironmentUpgrade.persistedFailure(context)
-                    if (!reason.isNullOrBlank()) android.util.Log.w("MapleSUUltraEnvironment",
-                        dev.maplesu.manager.runtime.ultra.UltraSdkLogging.redact("upgrade failed: $reason"))
-                    toast(R.string.ultra_env_update_failed)
+        upgrading = scope.launch {
+            try {
+                // 离开首页也要让结果落地：标记的撤回必须执行完。
+                val result = withContext(Dispatchers.IO + NonCancellable) {
+                    runCatching { UltraEnvironmentUpgrade.installBundled(context) }
+                        .getOrDefault(UltraEnvironmentUpgrade.Result.FAILED)
                 }
-                UltraEnvironmentUpgrade.Result.REFUSED -> toast(R.string.ultra_env_update_refused)
+                when (result) {
+                    UltraEnvironmentUpgrade.Result.SUBMITTED -> Unit
+                    UltraEnvironmentUpgrade.Result.FAILED -> {
+                        val reason = UltraEnvironmentUpgrade.persistedFailure(context)
+                        if (!reason.isNullOrBlank()) android.util.Log.w("MapleSUUltraEnvironment",
+                            dev.maplesu.manager.runtime.ultra.UltraSdkLogging.redact("upgrade failed: $reason"))
+                        toast(R.string.ultra_env_update_failed)
+                    }
+                    UltraEnvironmentUpgrade.Result.REFUSED -> toast(R.string.ultra_env_update_refused)
+                }
+            } finally {
+                busy = false
+                upgrading = null
+                operationChanged(UltraEnvironmentUpgrade.operationFlow.value)
             }
-            reading?.cancel()
-            reading = null
-            refresh()
         }
     }
 
     private fun apply(facts: UltraEnvFacts) {
-        observation = UltraEnvObservation.observe(observation, facts, UltraEnvironmentUpgrade.observationScope(context))
-        version = observation?.version
+        val currentScope = UltraEnvironmentUpgrade.observationScope(context)
+        // A later completed identity must survive an older full-facts worker finishing.
+        val current = mergeCompletedReadback(facts, currentScope,
+            UltraInstalledIdentityProbe.completedReadback(context)) ?: facts
+        latestFacts = current.takeIf { currentScope != null && it.observationScope == currentScope }
+        observation = UltraEnvObservation.observe(observation, current, currentScope)
         decided = observation?.upgrade ?: UltraEnvUpgrade.None
         readUnknown = observation?.readUnknown ?: true
         last = observation
@@ -157,9 +295,12 @@ class UltraEnvironmentUpdatePanel internal constructor(
     }
 
     private companion object {
+        val observationRead = BoundedPageRead<Pair<String?, UltraEnvFacts?>>(10_000L)
         val readRequests = AtomicLong()
         @Volatile
         var last: UltraEnvObservation? = null
+        @Volatile
+        var lastVersion: Pair<ModeActivation, String>? = null
     }
 }
 
@@ -178,13 +319,20 @@ fun rememberUltraEnvironmentPanel(
     val panel = remember { UltraEnvironmentUpdatePanel(context, scope) }
     val detectionRevision by ModeRuntime.detectionRevision.collectAsStateWithLifecycle()
     val rootAvailable by UltraEnvironmentProbe.rootAvailability.collectAsStateWithLifecycle(initialValue = false)
+    val environment by UltraEnvironmentProbe.observations.collectAsStateWithLifecycle(
+        initialValue = UltraEnvironmentProbe.currentSnapshot())
+    val identityRevision by UltraInstalledIdentityProbe.readbackRevision.collectAsStateWithLifecycle()
+    val upgradeOperation by UltraEnvironmentUpgrade.operationFlow.collectAsStateWithLifecycle()
     SideEffect { panel.allowed = visible && upgradeAllowed }
     // The Ultra brand may already be visible from saved local facts before the
     // live mode is active. Re-read when detection settles, without requiring a tab change.
-    LifecycleResumeEffect(visible, foreground, detectionRevision to rootAvailable) {
-        if (visible && foreground && ModeRuntime.active == WorkMode.LITE) panel.resume()
+    LifecycleResumeEffect(visible, foreground, Pair(detectionRevision, rootAvailable)) {
+        if (visible && foreground) panel.resume()
         onPauseOrDispose { panel.pause() }
     }
+    LaunchedEffect(panel, detectionRevision, environment.state) { panel.environmentChanged() }
+    LaunchedEffect(panel, identityRevision) { panel.readbackCompleted() }
+    LaunchedEffect(panel, upgradeOperation) { panel.operationChanged(upgradeOperation) }
     return panel
 }
 
@@ -221,7 +369,7 @@ internal fun ultraUpdateMessage(upgrade: UltraEnvUpgrade?, busy: Boolean): Strin
         ultraEnvironmentLabel(upgrade.to),
     )
 
-    else -> ""
+    else -> if (busy) stringResource(R.string.ultra_env_update_busy, ultraEnvironmentLabel(null)) else ""
 }
 
 /**

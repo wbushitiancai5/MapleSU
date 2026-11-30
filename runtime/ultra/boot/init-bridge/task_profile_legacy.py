@@ -42,6 +42,49 @@ def native_type(btf, name):
     return dict(signature=signature, bytes=size)
 
 
+def native_layout(definitions):
+    """Actual module-header layouts, separate from target Image BTF facts."""
+    selected = {
+        "task_struct": ("thread_info", "tasks", "thread_node"),
+        "thread_info": ("flags",), "signal_struct": ("thread_head",),
+        "pt_regs": ("regs", "syscallno"), "tracepoint": ("funcs", "iterator"),
+        "tracepoint_func": ("func", "data"),
+        "kretprobe": ("handler", "entry_handler", "kp", "maxactive", "nmissed"),
+        "kprobe": ("addr",), "list_head": ("next", "prev"),
+    }
+    layouts = {owner: definitions.named_structure_selected(owner, names)
+               for owner, names in selected.items()}
+    try:
+        work = definitions.named_structure_selected("thread_info", ("syscall_work",))
+    except ValueError as error:
+        if str(error) != "Missing required BTF structure members: thread_info":
+            raise
+    else:
+        if work["bytes"] != layouts["thread_info"]["bytes"]:
+            raise ValueError("ULTRA_BRIDGE_TASK_PROFILE_NATIVE_LAYOUT_THREAD_INFO")
+        layouts["thread_info"]["members"]["syscall_work"] = work["members"]["syscall_work"]
+    fields = {}
+    sized = {"task_struct", "pt_regs", "tracepoint", "tracepoint_func", "kretprobe", "list_head"}
+    for owner, layout in layouts.items():
+        if owner in sized:
+            fields[owner + ".__size"] = dict(offsetBytes=0, widthBytes=layout["bytes"],
+                ownerSizeBytes=layout["bytes"])
+        for name, member in layout["members"].items():
+            if owner == "kprobe" or (owner == "kretprobe" and name == "kp"):
+                continue
+            fields[owner + "." + name] = dict(offsetBytes=member["offset"],
+                widthBytes=member["bytes"], ownerSizeBytes=layout["bytes"], signature=member["signature"])
+    probe = layouts["kprobe"]
+    embedded = layouts["kretprobe"]["members"]["kp"]
+    address = probe["members"]["addr"]
+    if embedded["bytes"] != probe["bytes"] or embedded["signature"] != probe["signature"]:
+        raise ValueError("ULTRA_BRIDGE_TASK_PROFILE_NATIVE_LAYOUT_KPROBE")
+    fields["kretprobe.kp.addr"] = dict(offsetBytes=embedded["offset"] + address["offset"],
+        widthBytes=address["bytes"], ownerSizeBytes=layouts["kretprobe"]["bytes"], signature=address["signature"])
+    return dict(schema="maplesu-task-profile-native-layout/1", origin="module-dwarf-derived-btf",
+        targetImageBtf=False, fields=fields)
+
+
 def model_location(model, address):
     matches = [(index, address - base) for index, base in model.bases.items()
         if base <= address < base + len(model.sections[index])]
@@ -81,6 +124,18 @@ def callback(api, elf, btf, model, name, signature):
     return dict(symbol=pointer, signature=signature, section=section.name,
         offset=entry["st_value"], fileOffset=section["sh_offset"] + at,
         relocation=rows[0], canonical=model_location(model, canonical))
+
+
+def function_signature(api, definitions, name):
+    if name not in api.CALLBACKS:
+        return "*" + definitions.function(name)
+    # LTO may omit a FUNC record while retaining the typed callback VAR.
+    # callback() binds that exact 8B VAR to the real canonical code entry.
+    signature = definitions.variable(name + "_type")
+    if (not signature.startswith("*f") or definitions.functions.get(name) and
+            signature != "*" + definitions.function(name)):
+        api.fail("CALLBACK_FUNCTION_ABI:" + name)
+    return signature
 
 
 def trace_registration(api, model, name, canonical):
@@ -131,20 +186,58 @@ def trace_registration(api, model, name, canonical):
     return proofs
 
 
+def callback_machine_abi(signature):
+    """Project only simple pointer/64-bit integer parameters of the real module BTF.
+
+    This discards pointee names and integer signedness deliberately: target
+    instructions establish register transport, not a semantic C declaration.
+    """
+    import re
+    if not signature.startswith("*fv(") or not signature.endswith(";)"):
+        return None
+    arguments = signature[4:-1].split(";")
+    if arguments[-1] != "":
+        return None
+    arguments = arguments[:-1]
+    if len(arguments) != 3 or any(not re.fullmatch(r"(?:\*+(?:v|s[A-Za-z_][A-Za-z_0-9]*|i[1-8]:[0-9]+)|i8:[0-9]+)", arg)
+            for arg in arguments):
+        return None
+    return dict(pcs="aapcs64", argumentRegisters=["x0", "x1", "x2"], argumentBytes=[8, 8, 8])
+
+
 def task_member(api, model, contract, name, callsites, target, functions, canonical):
     unchecked = [row for row in callsites if row.get("cfiMode") == "unchecked-native-callsite"]
     if not unchecked:
         return model.member(name, callsites)
     if (len(callsites) != 1 or name != "msu_task_profile_sys_enter" or
-            "typeIdHex" in unchecked[0] or unchecked[0].get("proof") !=
-            "actual-symbol-bounded-uninstrumented-trace-loop-and-btf" or
-            unchecked[0].get("callbackSignature") != functions[name]["signature"] or
+            "typeIdHex" in unchecked[0] or
             target["taskProfileCallerTypeSets"].get(unchecked[0]["caller"]) != []):
         api.fail("UNCHECKED_TRACE_CALLBACK_ABI:" + name)
+    fact = unchecked[0]
+    if fact.get("proof") == "actual-symbol-bounded-uninstrumented-trace-loop-and-btf":
+        if fact.get("callbackSignature") != functions[name]["signature"]:
+            api.fail("UNCHECKED_TRACE_CALLBACK_ABI:" + name)
+        return dict(symbol=name, cfiMode="unchecked-native-callsite",
+            callbackSignature=functions[name]["signature"],
+            proof="actual-native-unchecked-trace-callsite-not-cfi-membership",
+            registration=trace_registration(api, model, name, canonical), runtimeOwnerQualified=False)
+    if (fact.get("proof") != "actual-symbol-bounded-uninstrumented-trace-loop-and-registration-writer" or
+            fact.get("caller") != "__traceiter_sys_enter" or fact.get("btfAvailable") is not False or
+            fact.get("machineAbiQualified") is not True or
+            any(fact.get(key) is not False for key in ("targetSemanticSignatureQualified", "targetCfiTypeIdQualified",
+                "runtimeOwnerQualified", "deviceQualified")) or
+            any(key in fact for key in ("callbackSignature", "iteratorSignature", "btfSha256")) or
+            not fact.get("registrationWriter") or callback_machine_abi(functions[name]["signature"]) is None or
+            {key: fact.get("callbackMachineAbi", {}).get(key) for key in ("pcs", "argumentRegisters", "argumentBytes")} !=
+            callback_machine_abi(functions[name]["signature"]) or
+            fact.get("callbackMachineAbi", {}).get("argumentSources") != ["record-data", "iterator-x1", "iterator-x2"] or
+            fact.get("callbackMachineAbi", {}).get("returnValueUsed") is not False):
+        api.fail("UNCHECKED_TRACE_CALLBACK_ABI:" + name)
     return dict(symbol=name, cfiMode="unchecked-native-callsite",
-        callbackSignature=functions[name]["signature"],
-        proof="actual-native-unchecked-trace-callsite-not-cfi-membership",
-        registration=trace_registration(api, model, name, canonical), runtimeOwnerQualified=False)
+        moduleCallbackSignature=functions[name]["signature"], callbackMachineAbi=fact["callbackMachineAbi"],
+        proof="actual-native-unchecked-trace-machine-abi-not-semantic-or-cfi-membership",
+        registration=trace_registration(api, model, name, canonical), machineAbiQualified=True,
+        targetSemanticSignatureQualified=False, targetCfiTypeIdQualified=False, runtimeOwnerQualified=False)
 
 
 def legacy_proof(api, data, target, functions):
@@ -155,8 +248,8 @@ def legacy_proof(api, data, target, functions):
     owner = model.symbol("__this_module")
     if owner["st_info"]["type"] != "STT_OBJECT" or owner["st_size"] <= 0:
         api.fail("LEGACY_NORMAL_MODULE_OWNER")
-    # The existing normal-module route proves init and real kernel workqueue
-    # callbacks too; static membership never claims module/shadow publication.
+    # Retain the actual native init consumer; requested callbacks are checked
+    # below. Static membership never claims module/shadow publication.
     normal = contract.verify_module(data, target)
     members = {}
     for name in api.CALLBACKS:
@@ -218,6 +311,18 @@ def verify_module(api, data, report):
     return True
 
 
+def verify_native_layout(api, report, bridge):
+    if "nativeLayout" not in report:
+        return
+    provenance = report["provenance"]
+    builder = api.retained_path(provenance["claimBuilder"], report, bridge)
+    sys.path.insert(0, str(builder.parent))
+    compiler = api.load_api("task_profile_legacy_verify_btf", builder)
+    derived = api.retained_path(provenance["derivedObject"], report, bridge)
+    if native_layout(compiler.object_btf(derived)) != report["nativeLayout"]:
+        api.fail("NATIVE_LAYOUT_FACTS")
+
+
 def verify_provenance(api, report, bridge, selection, build, config):
     provenance = report.get("provenance", {})
     for name, path in (("bridge", bridge), ("sourceSelection", selection), ("strictBuild", build), ("targetConfig", config)):
@@ -260,6 +365,8 @@ def verify_provenance(api, report, bridge, selection, build, config):
             not any(target_config.get(key) == "y" for key in ("CONFIG_CFI", "CONFIG_CFI_CLANG")) or
             any(target_config.get(key, "n") != build_config.get(key, "n") for key in LOCK_CONFIG)):
         api.fail("LEGACY_ACTUAL_CFI_POLICY")
+    api.package.verify_module_debug_source(provenance, bridge, build)
+    verify_native_layout(api, report, bridge)
     verify_module(api, bridge.read_bytes(), report)
 
 
@@ -337,9 +444,12 @@ def main(api):
     derived, probe = output / "task-profile-btf.elf", output / "native-probe-btf.elf"
     native = paths["nativeProbeObject"]
     native_elf = native.read_bytes().startswith(b"\x7fELF")
-    carrier = native if native_elf else bridge
+    debug_source = api.package.module_debug_source(bridge, paths["strictBuild"])
+    paths["moduleDebugSource"] = debug_source
+    before["moduleDebugSource"] = api.package.file_identity(debug_source)
+    carrier = native if native_elf else debug_source
     derivations = []
-    for source, destination in ((bridge, derived), (carrier, probe)):
+    for source, destination in ((debug_source, derived), (carrier, probe)):
         shutil.copyfile(source, destination)
         for argv in ([str(args.llvm_objcopy), "--decompress-debug-sections", str(destination)],
                 [str(args.pahole), "-J", "--btf_features_strict=var,global_var", str(destination)]):
@@ -388,7 +498,7 @@ def main(api):
     if types != {name: native_type(native_definitions, name) for name in types} or \
             values[::2] != [types["list_head"]["bytes"], types["rwlock_t"]["bytes"]]:
         api.fail("NATIVE_PROBE_BY_VALUE_TYPE")
-    functions = {name: api.function_record(elf, name, "*" + definitions.function(name),
+    functions = {name: api.function_record(elf, name, function_signature(api, definitions, name),
         {"mode": "legacy-lto-cfi"}, {}) for name in api.FUNCTIONS}
     callbacks = {name: callback(api, elf, definitions, model, name, functions[name]["signature"]) for name in api.CALLBACKS}
     if any(callbacks[name]["signature"] != definitions.typedef_function("kretprobe_handler_t") for name in api.CALLBACKS[1:]):
@@ -402,6 +512,7 @@ def main(api):
             lockConfig={key: config.get(key, "n") for key in LOCK_CONFIG}),
         nativeAlignment=dict(independentlyMeasuredFromBridgeBuild=True, values=values,
             listHeadAlignment=values[1], rwlockAlignment=values[3]),
+        nativeLayout=native_layout(definitions),
         cfiPolicy=dict(mode="legacy-lto-cfi", normalizeIntegers=normalize), functions=functions,
         tables={name: api.table_record(elf, name) for name in api.TABLES}, callbacks=callbacks,
         legacyTarget=target, legacyCfi=legacy_proof(api, bridge.read_bytes(), target, functions),

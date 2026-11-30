@@ -341,8 +341,9 @@ class UltraModuleInstallTransaction(
             val notSubmitted = install.operation == operation && !install.ok &&
                 !install.operationCompleted && install.data == null && when (install.sdkError) {
                     "MAPLESU_SDK_BUSY" -> install.sdkErrorCode in setOf(-1001, -1005)
+                    "MAPLESU_SDK_DEADLINE_EXCEEDED" -> install.sdkErrorCode == -1007
                     "MAPLESU_SDK_INTERRUPTED", "MAPLESU_BRIDGE_UNAVAILABLE",
-                    "MAPLESU_ULTRA_ROOT_KEY_ABSENT", "SDK_CREDENTIAL_SCOPE_CHANGED" -> install.sdkErrorCode == -1001
+                    "SDK_INSTALLATION_SCOPE_CHANGED" -> install.sdkErrorCode == -1001
                     else -> false
                 }
             val uncertain = !rolledBack && !notSubmitted

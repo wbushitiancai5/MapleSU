@@ -53,6 +53,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.splashscreen.SplashScreenViewProvider
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -517,11 +518,16 @@ class MainActivity : ComponentActivity() {
                             entry<Route.Recovery>(swipeDismiss = if (recoveryBackEnabled) swipeDismiss else NavSwipeDirection.None) { key ->
                                 dev.maplesu.manager.workmode.ui.RecoveryScreen(
                                     switchId = key.switchId,
+                                    runtime = dev.maplesu.manager.workmode.ui.ProductionRecoveryRuntime,
                                     onBackEnabledChange = { enabled ->
                                         if (navigator.current() == key) recoveryBackEnabled = enabled
                                     },
                                     onOpenDiagnosis = {
                                         navigator.push(Route.Diagnosis(key.switchId))
+                                    },
+                                    onOpenEnvironmentSettings = {
+                                        if (Route.Settings in navigator.backStack) navigator.popUntil { it == Route.Settings }
+                                        else navigator.push(Route.Settings)
                                     },
                                 )
                             }
@@ -559,7 +565,14 @@ class MainActivity : ComponentActivity() {
                             entry<Route.Home>(swipeDismiss = swipeDismiss) { mainScreenEntry() }
                             entry<Route.SuperUser>(swipeDismiss = swipeDismiss) { mainScreenEntry() }
                             entry<Route.Module>(swipeDismiss = swipeDismiss) { mainScreenEntry() }
-                            entry<Route.Settings>(swipeDismiss = swipeDismiss) { mainScreenEntry() }
+                            entry<Route.Settings>(swipeDismiss = swipeDismiss) {
+                                SettingPager(
+                                    navigator = navigator,
+                                    bottomInnerPadding = 0.dp,
+                                    isCurrentPage = true,
+                                    onBack = { navigator.pop() },
+                                )
+                            }
                         }
                     }
 
@@ -630,11 +643,8 @@ class MainActivity : ComponentActivity() {
             val uapiOk = runCatching {
                 Natives.kernelUAPIVersion >= Natives.managerUAPIVersion
             }.getOrDefault(false)
-            // 🛑 Ultra 环境：`install()` = `RuntimeDeployment` → `MapleSuCredentialStore` /
-            //    `MapleSuCommandExecutor` → `libmaplesu_runtime.so`。在 MapleSU Ultra 内核上那条
-            //    路径会触发系统重启（2026-10-29 实测），而 Ultra 的部署完全由 SDK 自己负责
-            //    （设置页「安装/激活环境」）。这里用缓存的 Ultra 探针结果挡住它：
-            //    `Natives.isManager` 现在在 Ultra Running 时也为 true，所以必须在这里再拦一次。
+            // Ultra 部署由设置页的免 Key SDK 安装流程负责；启动预热只读取后端缓存。
+            // Ultra Running 时 Natives.isManager 也为 true，故保留此独立路由门控。
             val ultraRunning = runCatching { ultraProbe.usesUltraBackend(this) }.getOrDefault(false)
             if (uapiOk && !ultraRunning) {
                 modeRuntime.runIfLite {

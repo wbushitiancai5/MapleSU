@@ -44,11 +44,25 @@ internal object UltraKernelBtf {
         names.sorted().associateWith { variableSignature(it) ?: throw Invalid("VARIABLE_MISSING:$it") }
     }
 
+    fun dataObjectSizes(kernel: ByteArray, symbols: UltraKernelSymbols,
+                        signatures: Map<String, String>): Map<String, Long>? = readAbi(kernel, symbols) {
+        signatures.toSortedMap().mapValues { (name, expected) -> dataObjectSize(name, expected) }
+    }
+
     fun enumValue(kernel: ByteArray, symbols: UltraKernelSymbols, name: String): Long? =
         readAbi(kernel, symbols) { enumValue(name) }
 
-    fun integerVariable(kernel: ByteArray, symbols: UltraKernelSymbols, name: String): Long? =
-        readAbi(kernel, symbols) { integerVariable(symbols, name) }
+    fun integerVariable(kernel: ByteArray, symbols: UltraKernelSymbols, name: String): Long? {
+        readAbi(kernel, symbols) { integerVariable(symbols, name) }?.let { return it }
+        // Some targets omit BTF VAR records while retaining the initialized data symbol.
+        val addresses = symbols.offsetsOf(name)
+        if (addresses.isEmpty()) return null
+        val offset = addresses.singleOrNull() ?: throw UltraKernelGenerateException(
+            UltraKernelGenerateCodes.STRUCT_OFFSET, "BTF_ABI_VARIABLE_ADDRESS:$name")
+        if (offset < 0 || offset.toLong() + 4 > kernel.size) throw UltraKernelGenerateException(
+            UltraKernelGenerateCodes.STRUCT_OFFSET, "BTF_ABI_VARIABLE_BOUNDS:$name")
+        return UltraKernelA64.le32Bits(kernel, offset).toLong() and 0xffffffffL
+    }
 
     private fun <T> readAbi(kernel: ByteArray, symbols: UltraKernelSymbols, read: Reader.() -> T): T? {
         val start = symbols.offsetOf("__start_BTF") ?: return null
@@ -80,13 +94,16 @@ internal object UltraKernelBtf {
 
     /** One target parse for the complete imported-function/callback contract. */
     fun signatures(kernel: ByteArray, symbols: UltraKernelSymbols, functions: Set<String>,
-                   members: Set<String>): Map<String, String>? {
+                   members: Set<String>, optionalFunctions: Set<String> = emptySet()): Map<String, String>? {
         val start = symbols.offsetOf("__start_BTF") ?: return null
         return try {
             val reader = Reader(kernel, start, symbols.offsetOf("__stop_BTF") ?: kernel.size)
             val result = linkedMapOf<String, String>()
-            for (key in functions.sorted()) result[key] = reader.functionSignature(key)
-                ?: throw Invalid("FUNCTION_MISSING:$key")
+            for (key in functions.sorted()) {
+                val signature = reader.functionSignature(key)
+                if (signature != null) result[key] = signature
+                else if (key !in optionalFunctions) throw Invalid("FUNCTION_MISSING:$key")
+            }
             for (key in members.sorted()) {
                 val separator = key.indexOf('.')
                 requireBtf(separator > 0 && separator < key.lastIndex, "CALLBACK_QUERY:$key")
@@ -98,6 +115,12 @@ internal object UltraKernelBtf {
             throw UltraKernelGenerateException(UltraKernelGenerateCodes.STRUCT_OFFSET, "BTF_ABI_${error.message}")
         }
     }
+
+    /** A missing assembly FUNC still needs an actual compiler-described target caller. */
+    fun directCallers(kernel: ByteArray, symbols: UltraKernelSymbols, targets: Map<String, Int>,
+                      textStart: Int, textEnd: Int): Map<String, Set<String>> = readAbi(kernel, symbols) {
+        directCallers(symbols, targets, textStart, textEnd)
+    } ?: error("ULTRA_KERNEL_RESIDENT_ABI_BTF_REQUIRED")
 
     fun functionParameterCount(kernel: ByteArray, symbols: UltraKernelSymbols, name: String): Int? {
         val start = symbols.offsetOf("__start_BTF") ?: return null
@@ -124,6 +147,9 @@ internal object UltraKernelBtf {
         callbacks: Map<String, String>, origins: Map<String, UltraKernelResidentAbi.CallbackOrigin>): Map<String, Set<Int>> =
         readAbi(kernel, symbols) { managementCallbackTypeids(symbols, callbacks, origins) }
             ?: error("ULTRA_KERNEL_MANAGEMENT_ABI_BTF_REQUIRED")
+
+    fun tracepointCallbackSignature(kernel: ByteArray, symbols: UltraKernelSymbols, key: String): String? =
+        readAbi(kernel, symbols) { tracepointCallbackSignature(symbols, key) }
 
     fun sessionCallbackTypeids(kernel: ByteArray, symbols: UltraKernelSymbols,
         callbacks: Map<String, String>): Map<String, Set<Int>> =
@@ -236,6 +262,33 @@ internal object UltraKernelBtf {
             return types[id]
         }
 
+        fun directCallers(symbols: UltraKernelSymbols, targets: Map<String, Int>,
+                          textStart: Int, textEnd: Int): Map<String, Set<String>> {
+            val result = targets.mapValues { linkedSetOf<String>() }
+            val remaining = targets.entries.associate { it.value to it.key }.toMutableMap()
+            val visited = hashSetOf<Int>()
+            for (function in types.filter { it.kind == 12 }) {
+                val caller = name(function.name)
+                for (start in symbols.offsetsOf(caller).distinct()) {
+                    if (start < textStart || start >= textEnd || start and 3 != 0 || !visited.add(start)) continue
+                    val stop = minOf(symbols.nextOffset(start) ?: textEnd, textEnd)
+                    if (stop <= start || stop - start > 256 * 1024) continue
+                    for (at in start until stop - 3 step 4) {
+                        val instruction = UltraKernelA64.le32Bits(data, at)
+                        if (!UltraKernelA64.isBl(instruction)) continue
+                        val target = at.toLong() + (instruction shl 6 shr 4).toLong()
+                        if (target < 0 || target > Int.MAX_VALUE || target == start.toLong()) continue
+                        val imported = remaining[target.toInt()] ?: continue
+                        requireBtf(functionSignature(caller) != null, "ASM_CALLER:$caller")
+                        result.getValue(imported).add(caller)
+                        remaining.remove(target.toInt())
+                        if (remaining.isEmpty()) return result
+                    }
+                }
+            }
+            return result
+        }
+
         private fun resolved(id: Int): Int {
             var at = id
             repeat(64) {
@@ -252,8 +305,11 @@ internal object UltraKernelBtf {
             return when (t.kind) {
                 2 -> 8L
                 1, 4, 5, 6, 16, 19 -> t.value.toLong().also { requireBtf(it >= 0, "TYPE_SIZE") }
-                3 -> size(u32(t.extra), depth + 1) * u32(t.extra + 8).toLong().also {
-                    requireBtf(it >= 0, "ARRAY_SIZE")
+                3 -> {
+                    val element = size(u32(t.extra), depth + 1)
+                    val count = u32(t.extra + 8).toLong()
+                    requireBtf(count >= 0 && (count == 0L || element <= Long.MAX_VALUE / count), "ARRAY_SIZE")
+                    element * count
                 }
                 else -> throw Invalid("FIELD_TYPE")
             }
@@ -466,6 +522,49 @@ internal object UltraKernelBtf {
             return values.singleOrNull()
         }
 
+        fun dataObjectSize(wanted: String, expected: String): Long {
+            requireBtf(expected.isNotEmpty() && expected.length <= 65536, "VARIABLE_SIGNATURE:$wanted")
+            val variables = types.filter { it.kind == 14 && name(it.name) == wanted }
+            if (variables.isNotEmpty()) {
+                requireBtf(variables.map { signature(it.value) }.distinct() == listOf(expected),
+                    "VARIABLE_TYPE:$wanted")
+                val sizes = variables.map { size(it.value) }.distinct()
+                requireBtf(sizes.size == 1 && sizes.single() > 0, "VARIABLE_SIZE:$wanted")
+                return sizes.single()
+            }
+            // Vendor Images may omit VAR records while retaining the complete type
+            // graph. The bound reference declaration supplies symbol/type identity;
+            // compare its full canonical shape and derive size from actual target BTF.
+            val kinds = when (expected.first()) {
+                'i' -> setOf(1)
+                '*' -> setOf(2)
+                'a' -> setOf(3)
+                's' -> setOf(4)
+                'u' -> setOf(5)
+                'e' -> setOf(6, 19)
+                else -> throw Invalid("VARIABLE_OBJECT_TYPE:$wanted")
+            }
+            val label = if (expected.first() in "su") expected.indexOf(':').let { at ->
+                requireBtf(at > 0, "VARIABLE_OBJECT_TYPE:$wanted")
+                expected.substring(1, at)
+            } else null
+            val candidates = types.indices.filter { index ->
+                val record = types[index]
+                record.kind in kinds && (label == null || name(record.name) == label)
+            }
+            val shapes = candidates.mapNotNull { index ->
+                try { index to signature(index) } catch (error: Invalid) {
+                    if (label != null) throw error
+                    null // Unrelated anonymous graphs need not fit this object's signature budget.
+                }
+            }.toMap()
+            requireBtf(label == null || label.isEmpty() || shapes.values.distinct() == listOf(expected),
+                "VARIABLE_OBJECT_AMBIGUOUS:$wanted")
+            val sizes = shapes.filterValues { it == expected }.keys.map { size(it) }.distinct()
+            requireBtf(sizes.size == 1 && sizes.single() > 0, "VARIABLE_OBJECT_MISSING:$wanted")
+            return sizes.single()
+        }
+
         fun enumValue(wanted: String): Long? {
             val values = linkedSetOf<Long>()
             for (record in types.filter { it.kind == 6 || it.kind == 19 }) {
@@ -527,23 +626,47 @@ internal object UltraKernelBtf {
                 return word ushr 22 and 3 == 0 || word and 31 != register
             if (word and 0xffe00c00.toInt() == 0xb8400000.toInt() ||
                 word and 0xffe00c00.toInt() == 0xf8400000.toInt()) return word and 31 != register
-            if (word and 0x1f800000 == 0x12800000 || word and 0x1f000000 == 0x11000000 ||
-                word and 0x1f000000 == 0x0a000000 || word and 0x1f000000 == 0x0b000000)
+            if (word and 0x1f800000 == 0x12800000 || word and 0x1f800000 == 0x12000000 ||
+                word and 0x1f000000 == 0x11000000 ||
+                word and 0x1f000000 == 0x0a000000 || word and 0x1f000000 == 0x0b000000 ||
+                word and 0x1fe00000 == 0x1a800000)
                 return word and 31 != register
             return false
         }
 
-        private fun sessionLoad(before: Int, start: Int, register: Int, offset: Int): Pair<Int, Int>? {
-            var at = before - 4
-            while (at >= start) {
-                val word = UltraKernelA64.le32Bits(data, at)
-                if (word and 0xffc00000.toInt() == 0xf9400000.toInt() && word and 31 == register) {
-                    return if ((word ushr 10 and 4095) * 8 == offset) at to (word ushr 5 and 31) else null
+        /** All live paths must reach the same member load, including out-of-line cold blocks. */
+        private fun sessionLoad(before: Int, start: Int, register: Int, offset: Int,
+            predecessors: Map<Int, List<Int>>): Pair<Int, Int>? {
+            if (register == 31 || before !in predecessors) return null
+            val pending = java.util.ArrayDeque<Pair<Int, Int>>()
+            val visited = hashSetOf<Pair<Int, Int>>()
+            val loads = linkedSetOf<Pair<Int, Int>>()
+            pending.add(before to register)
+            while (pending.isNotEmpty()) {
+                val state = pending.removeFirst()
+                if (!visited.add(state)) continue
+                if (visited.size > 65536 || state.first == start) return null
+                val incoming = predecessors[state.first] ?: return null
+                if (incoming.isEmpty()) return null
+                for (previous in incoming) {
+                    val word = UltraKernelA64.le32Bits(data, previous)
+                    val value = state.second
+                    if (word and 0xffc00000.toInt() == 0xf9400000.toInt() && word and 31 == value) {
+                        if ((word ushr 10 and 4095) * 8 != offset || word ushr 5 and 31 == 31) return null
+                        loads += previous to (word ushr 5 and 31)
+                        if (loads.size > 1) return null
+                    } else {
+                        val source = if (word and 0xffe0ffe0.toInt() == 0xaa0003e0.toInt() && word and 31 == value)
+                            word ushr 16 and 31 else {
+                            if (!sessionPointerPreserves(word, value)) return null
+                            value
+                        }
+                        if (source == 31) return null
+                        pending.add(previous to source)
+                    }
                 }
-                if (!sessionPreserves(word, register)) return null
-                at -= 4
             }
-            return null
+            return loads.singleOrNull()
         }
 
         private fun sessionArgument(from: Int, until: Int, source: Int, argument: Int, call: Int): Boolean {
@@ -558,7 +681,8 @@ internal object UltraKernelBtf {
                         aliases[destination] = aliases[word ushr 16 and 31]
                     word and 0x3f000000 == 0x39000000 ->
                         if (word ushr 22 and 3 != 0) aliases[destination] = -1
-                    word and 0x1f800000 == 0x12800000 || word and 0x1f000000 == 0x11000000 ||
+                    word and 0x1f800000 == 0x12800000 || word and 0x1f800000 == 0x12000000 ||
+                        word and 0x1f000000 == 0x11000000 ||
                         word and 0x1f000000 == 0x0a000000 || word and 0x1f000000 == 0x0b000000 ->
                         if (destination != 31) aliases[destination] = -1
                     word and 0x7e000000 == 0x34000000 -> {
@@ -586,6 +710,10 @@ internal object UltraKernelBtf {
                 word and 0xfffff09f.toInt() == 0xd503309f.toInt()) return register != 30
             if (word and 0xfff00000.toInt() == 0xd5300000.toInt()) return word and 31 != register
             if (word and 0xfff00000.toInt() == 0xd5100000.toInt()) return true
+            if (word and 0xbfff7c00.toInt() == 0x885f7c00.toInt()) // LDXR/LDAXR write their scalar destination.
+                return word and 31 != register
+            if (word and 0x3fe07c00 == 0x08007c00) // STXR/STLXR write only their W-status register.
+                return word ushr 16 and 31 != register
             if (word and 0x3f000000 == 0x39000000)
                 return word ushr 22 and 3 == 0 || word and 31 != register
             if (word and 0x3f000000 == 0x38000000) {
@@ -604,10 +732,8 @@ internal object UltraKernelBtf {
             return false
         }
 
-        /** Every native predecessor must retain a typed caller argument; loops add no assumptions. */
-        private fun sessionPointerArgument(entry: Int, end: Int, before: Int, register: Int,
-            parameters: Set<Int>): Boolean {
-            if (register == 31 || parameters.isEmpty() || end - entry > 262144) return false
+        private fun sessionPredecessors(entry: Int, end: Int): Map<Int, List<Int>>? {
+            if (entry < 0 || end <= entry || end > data.size || end - entry > 262144) return null
             val predecessors = hashMapOf<Int, MutableList<Int>>()
             val successors = hashMapOf<Int, MutableList<Int>>()
             fun edge(from: Int, target: Int) {
@@ -647,7 +773,13 @@ internal object UltraKernelBtf {
                 if (!reachable.add(position)) continue
                 for (target in successors[position].orEmpty()) forward.add(target)
             }
-            if (before !in reachable) return false
+            return reachable.associateWith { position -> predecessors[position].orEmpty().filter { it in reachable } }
+        }
+
+        /** Every live predecessor must retain the same typed argument or the proven source value. */
+        private fun sessionPointerArgument(entry: Int, before: Int, register: Int,
+            parameters: Set<Int>, predecessors: Map<Int, List<Int>>, source: Pair<Int, Int>? = null): Boolean {
+            if (register == 31 || source == null && parameters.isEmpty() || before !in predecessors) return false
             val pending = java.util.ArrayDeque<Pair<Int, Int>>()
             val visited = hashSetOf<Pair<Int, Int>>()
             pending.add(before to register)
@@ -657,12 +789,17 @@ internal object UltraKernelBtf {
                 if (!visited.add(state)) continue
                 if (visited.size > 65536) return false
                 val (position, value) = state
-                if (position == entry) {
-                    if (value !in parameters) return false
+                if (source != null && position == source.first) {
+                    if (value != source.second) return false
                     reachedEntry = true
                     continue
                 }
-                val incoming = predecessors[position]?.filter { it in reachable } ?: return false
+                if (position == entry) {
+                    if (source != null || value !in parameters) return false
+                    reachedEntry = true
+                    continue
+                }
+                val incoming = predecessors[position] ?: return false
                 if (incoming.isEmpty()) return false
                 for (previous in incoming) {
                     val word = UltraKernelA64.le32Bits(data, previous)
@@ -718,6 +855,9 @@ internal object UltraKernelBtf {
                 "file_operations.compat_ioctl" to listOf("compat_ptr_ioctl", "__arm64_compat_sys_ioctl"),
                 "file_operations.flush" to listOf("filp_close"),
                 "file_operations.release" to listOf("__fput"),
+                "file_operations.read" to listOf("vfs_read", "__kernel_read"),
+                "file_operations.read_iter" to listOf("vfs_iter_read", "__kernel_read", "new_sync_read"),
+                "kprobe.pre_handler" to listOf("aggr_pre_handler", "kprobe_breakpoint_handler"),
                 "callback_head.func" to listOf("rcu_do_batch", "srcu_invoke_callbacks", "rcu_core"),
                 "work_struct.func" to listOf("process_one_work", "process_scheduled_works", "worker_thread", "rescuer_thread"))
             requireBtf(sources.keys.containsAll(callbacks.keys), "SESSION_CALLER_MEMBERS")
@@ -747,36 +887,45 @@ internal object UltraKernelBtf {
                     if (declarations.isEmpty()) continue
                     requireBtf(declarations.map { signature(it, semantic = true) }.distinct().size == 1,
                         "SESSION_CALLER_DECLARATION:$caller")
-                    val workerParameters = if (key == "work_struct.func") {
+                    val pointerOwner = when (key) {
+                        "work_struct.func" -> "worker"
+                        "file_operations.read", "file_operations.read_iter", "file_operations.flush" -> "file"
+                        else -> null
+                    }
+                    val sourceParameters = if (pointerOwner != null) {
                         val alternatives = declarations.map { declaration ->
                             val prototype = type(resolved(type(declaration).value))
                             requireBtf(prototype.kind == 13, "SESSION_CALLER_PROTOTYPE:$caller")
                             (0 until minOf(prototype.count, 8)).filterTo(linkedSetOf()) { parameter ->
-                                signature(u32(prototype.extra + parameter * 8 + 4), semantic = true) == "*sworker"
+                                signature(u32(prototype.extra + parameter * 8 + 4), semantic = true) == "*s$pointerOwner"
                             }
                         }.distinct()
                         requireBtf(alternatives.size == 1, "SESSION_CALLER_PARAMETER:$caller")
                         alternatives.single()
                     } else emptySet()
-                    if (key == "work_struct.func" && workerParameters.isEmpty()) continue
+                    if (pointerOwner != null && sourceParameters.isEmpty()) continue
                     for (entry in symbols.offsetsOf(caller).distinct()) {
                         requireBtf(entry >= textStart && entry % 4 == 0 && symbols.nameAt(entry) == caller,
                             "SESSION_CALLER_ADDRESS:$caller")
                         val end = symbols.nextOffset(entry) ?: throw Invalid("SESSION_CALLER_EXTENT:$caller")
                         requireBtf(end > entry && end <= textEnd, "SESSION_CALLER_EXTENT:$caller")
+                        val predecessors = sessionPredecessors(entry, end)
+                            ?: throw Invalid("SESSION_CALLER_CFG:$caller")
                         var call = entry
                         while (call.toLong() + 4 <= end) {
                             val instruction = UltraKernelA64.le32Bits(data, call)
                             if (instruction and 0xfffffc1f.toInt() == 0xd63f0000.toInt()) {
                                 val register = instruction ushr 5 and 31
-                                val load = sessionLoad(call, entry, register, loaded.offset)
+                                val load = sessionLoad(call, entry, register, loaded.offset, predecessors)
                                 if (load != null) {
                                     val parent = if (fileOperations == null) null else
-                                        sessionLoad(load.first, entry, load.second, fileOperations.offset)
+                                        sessionLoad(load.first, entry, load.second, fileOperations.offset, predecessors)
                                     val origin = if (fileOperations != null) parent else load
                                     val argument = if (key == "file_operations.release") 1 else 0
-                                    val typedSource = if (key == "work_struct.func")
-                                        sessionPointerArgument(entry, end, load.first, load.second, workerParameters)
+                                    val typedSource = if (pointerOwner != null) origin != null &&
+                                        sessionPointerArgument(entry, origin.first, origin.second, sourceParameters, predecessors) &&
+                                            (key != "file_operations.flush" || sessionPointerArgument(entry, call,
+                                                argument, emptySet(), predecessors, origin))
                                     else origin != null &&
                                         sessionArgument(origin.first, call - 24, origin.second, argument, call)
                                     if (typedSource) {
@@ -823,16 +972,16 @@ internal object UltraKernelBtf {
                 val ids = result[expected] ?: continue
                 val functionName = name(function.name)
                 val addresses = symbols.offsetsOf(functionName).distinct()
-                requireBtf(addresses.size <= 1, "FUNCTION_TYPEID_ADDRESS_AMBIGUOUS:$functionName")
-                val entry = addresses.singleOrNull() ?: continue
-                // Do not turn a synthesized LTO alias into a target type-ID anchor.
-                if (symbols.nameAt(entry) != functionName) continue
-                if (entry.toLong() < textStart.toLong() + 4 ||
-                    entry.toLong() + 4 > textEnd || entry % 4 != 0) continue
-                requireBtf(namedFunctions.getValue(functionName).all {
-                    candidateSignature(it) == expected
-                }, "FUNCTION_TYPEID_FUNCTION_AMBIGUOUS:$functionName")
-                ids += UltraKernelA64.le32Bits(data, entry - 4)
+                for (entry in addresses) {
+                    // Do not turn a synthesized LTO alias into a target type-ID anchor.
+                    if (addresses.size == 1 && symbols.nameAt(entry) != functionName) continue
+                    if (entry.toLong() < textStart.toLong() + 4 ||
+                        entry.toLong() + 4 > textEnd || entry % 4 != 0) continue
+                    requireBtf(namedFunctions.getValue(functionName).all {
+                        candidateSignature(it) == expected
+                    }, "FUNCTION_TYPEID_FUNCTION_AMBIGUOUS:$functionName")
+                    ids += UltraKernelA64.le32Bits(data, entry - 4)
+                }
             }
             for ((expected, ids) in result)
                 requireBtf(ids.isNotEmpty(), "FUNCTION_TYPEID_MISSING:$expected")
@@ -883,9 +1032,125 @@ internal object UltraKernelBtf {
             return result
         }
 
+        private data class TracepointCallback(val signature: String, val entry: Int, val end: Int,
+            val funcsAddress: Int, val fields: Map<String, UltraKernelLayoutField>)
+
+        private fun tracepointCallback(symbols: UltraKernelSymbols, key: String): TracepointCallback {
+            requireBtf(symbols is UltraKernelKallsymsTable && key in setOf("sched_process_exec", "sched_process_exit"),
+                "TRACE_CALLBACK_SOURCE:$key")
+            fun unique(name: String) = symbols.memoryOffsetsOf(name).distinct().singleOrNull()
+                ?: throw Invalid("TRACE_CALLBACK_SYMBOL:$name")
+            val expected = typedefSignature("btf_trace_$key") ?: throw Invalid("TRACE_CALLBACK_TYPE_MISSING:$key")
+            requireBtf(expected.startsWith("*fv(") &&
+                functionSignature("__traceiter_$key") == "fi4:16777248" + expected.substring(3),
+                "TRACE_CALLBACK_PROTOTYPE:$key")
+            val fields = abi(setOf("tracepoint.__size", "tracepoint.name", "tracepoint.iterator", "tracepoint.funcs",
+                "tracepoint_func.__size", "tracepoint_func.func", "tracepoint_func.data"), emptySet()).fields
+            val pointerFields = listOf("tracepoint.name", "tracepoint.iterator", "tracepoint.funcs",
+                "tracepoint_func.func", "tracepoint_func.data").map(fields::getValue)
+            requireBtf(pointerFields.all { it.widthBytes == 8 && it.offsetBytes % 8 == 0 } &&
+                pointerFields.take(3).map { it.offsetBytes }.distinct().size == 3 &&
+                pointerFields.drop(3).map { it.offsetBytes }.distinct().size == 2, "TRACE_CALLBACK_FIELDS:$key")
+            val point = unique("__tracepoint_$key"); val entry = unique("__traceiter_$key")
+            val end = symbols.nextOffset(entry) ?: throw Invalid("TRACE_CALLBACK_EXTENT:$key")
+            val pointEnd = symbols.nextOffset(point) ?: throw Invalid("TRACE_CALLBACK_OBJECT_EXTENT:$key")
+            requireBtf(point >= unique("_data") && point % 8 == 0 &&
+                point.toLong() + fields.getValue("tracepoint.__size").widthBytes <= pointEnd &&
+                pointEnd <= unique("_edata") && unique("_edata") <= data.size &&
+                entry >= unique("_stext") + 4 && entry % 4 == 0 && end > entry &&
+                end <= unique("_etext") && end <= data.size && end - entry <= 65536 &&
+                symbols.nameAt(point) == "__tracepoint_$key" && symbols.nameAt(entry) == "__traceiter_$key",
+                "TRACE_CALLBACK_BOUNDS:$key")
+            fun pointer(field: String): Long = java.nio.ByteBuffer.wrap(data, point + fields.getValue(field).offsetBytes, 8)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).long
+            val raw = symbols as UltraKernelKallsymsTable
+            requireBtf(pointer("tracepoint.iterator") - raw.textBase == entry.toLong(), "TRACE_CALLBACK_ITERATOR:$key")
+            val nameAt = pointer("tracepoint.name") - raw.textBase
+            requireBtf(nameAt >= 0 && nameAt + key.length + 1 <= data.size &&
+                key.toByteArray(Charsets.US_ASCII).indices.all { data[nameAt.toInt() + it] == key[it].code.toByte() } &&
+                data[nameAt.toInt() + key.length] == 0.toByte(), "TRACE_CALLBACK_NAME:$key")
+            return TracepointCallback(expected, entry, end, point + fields.getValue("tracepoint.funcs").offsetBytes, fields)
+        }
+
+        fun tracepointCallbackSignature(symbols: UltraKernelSymbols, key: String): String =
+            tracepointCallback(symbols, key).signature
+
+        /** A narrow native loop proof; a matching typedef alone does not anchor a callsite. */
+        private fun tracepointCallbackTypeid(symbols: UltraKernelKallsymsTable, key: String, expected: String): Int {
+            val trace = tracepointCallback(symbols, key)
+            requireBtf(trace.signature == expected, "TRACE_CALLBACK_TYPE:$key")
+            fun word(at: Int) = UltraKernelA64.le32Bits(data, at)
+            fun branch(at: Int) = at + UltraKernelA64.signExtend(((word(at) ushr 5) and 0x7ffff).toLong(), 19).toInt() * 4
+            val addresses = (trace.entry until trace.end - 4 step 4).filter { at ->
+                val a = word(at); val b = word(at + 4); val base = a and 31
+                if (!UltraKernelA64.isAdrp(a) || b and 0xffc00000.toInt() != 0xf9400000.toInt() ||
+                    b ushr 5 and 31 != base) false else {
+                    val immediate = (((a ushr 5) and 0x7ffff).toLong() shl 2) or ((a ushr 29) and 3).toLong()
+                    (at.toLong() and -4096L) + (UltraKernelA64.signExtend(immediate, 21) shl 12) +
+                        ((b ushr 10) and 4095) * 8 == trace.funcsAddress.toLong()
+                }
+            }
+            requireBtf(addresses.size == 1, "TRACE_CALLBACK_FUNCS_ADDRESS:$key")
+            val first = addresses.single(); val node = word(first + 4) and 31
+            val calls = (trace.entry until trace.end step 4).filter {
+                word(it) and 0xfffffc1f.toInt() == 0xd63f0000.toInt()
+            }
+            requireBtf(calls.size == 1, "TRACE_CALLBACK_CALL_UNIQUE:$key")
+            val call = calls.single(); val fn = word(call) ushr 5 and 31
+            requireBtf(node in 19..28 && fn in 3..15 && first + 12 <= call - 24 && call + 12 < trace.end &&
+                word(first + 8) and 0xff00001f.toInt() == 0xb4000000.toInt() or node,
+                "TRACE_CALLBACK_LIST:$key")
+            for (at in trace.entry until first step 4) {
+                val value = word(at)
+                requireBtf(value in setOf(0xd503233f.toInt(), 0xd503245f.toInt(), 0xd503201f.toInt(), 0x910003fd.toInt()) ||
+                    value and 0x3a400000 == 0x28000000 && value ushr 30 == 2 && value ushr 5 and 31 == 31 &&
+                    value and 31 in 19..30 && value ushr 10 and 31 in 19..30, "TRACE_CALLBACK_PREFIX:$key")
+            }
+            val prototypes = named.getValue("btf_trace_$key").filter { type(it).kind == 8 }.map {
+                val pointer = type(resolved(it))
+                requireBtf(pointer.kind == 2, "TRACE_CALLBACK_POINTER:$key")
+                type(resolved(pointer.value))
+            }.distinct()
+            requireBtf(prototypes.size == 1 && prototypes.single().kind == 13, "TRACE_CALLBACK_PROTOTYPE:$key")
+            val prototype = prototypes.single()
+            val widths = (0 until prototype.count).map { size(u32(prototype.extra + it * 8 + 4)).toInt() }
+            requireBtf(widths.size in 2..8 && widths.first() == 8 && widths.all { it in setOf(4, 8) },
+                "TRACE_CALLBACK_ARGUMENT_WIDTH:$key")
+            fun move(to: Int, from: Int, width: Int) = (if (width == 8) 0xaa0003e0.toInt() else 0x2a0003e0) or (from shl 16) or to
+            val saves = linkedMapOf<Int, Int>()
+            for (index in 1 until widths.size) {
+                val at = first + 8 + index * 4; val value = word(at); val source = value ushr 16 and 31; val target = value and 31
+                requireBtf(source in 1 until widths.size && target in 19..28 && target != node &&
+                    source !in saves && target !in saves.values && value == move(target, source, widths[source]),
+                    "TRACE_CALLBACK_ARGUMENT_SAVE:$key")
+                saves[source] = target
+            }
+            val loop = first + 8 + widths.size * 4
+            val callback = trace.fields.getValue("tracepoint_func.func"); val opaque = trace.fields.getValue("tracepoint_func.data")
+            fun load(at: Int, target: Int, offset: Int) = offset >= 0 && offset % 8 == 0 && offset / 8 <= 4095 &&
+                word(at) == 0xf9400000.toInt() or ((offset / 8) shl 10) or (node shl 5) or target
+            requireBtf(loop + (widths.size + 1) * 4 == call - 24 && load(loop, fn, callback.offsetBytes),
+                "TRACE_CALLBACK_FUNCTION_LOAD:$key")
+            val restored = linkedSetOf<Int>()
+            for (at in loop + 4 until call - 24 step 4) {
+                val value = word(at); val target = value and 31
+                requireBtf(target in widths.indices && restored.add(target) &&
+                    if (target == 0) load(at, 0, opaque.offsetBytes)
+                    else value == move(target, saves.getValue(target), widths[target]), "TRACE_CALLBACK_ARGUMENT_RESTORE:$key")
+            }
+            val stride = trace.fields.getValue("tracepoint_func.__size").widthBytes
+            requireBtf(restored == widths.indices.toSet() && stride in 16..255 && stride % 8 == 0 &&
+                word(call + 4) == 0xf8400c00.toInt() or (stride shl 12) or (node shl 5) or fn &&
+                word(call + 8) and 0xff00001f.toInt() == 0xb5000000.toInt() or fn &&
+                branch(call + 8) == loop && branch(first + 8) == call + 12 && word(call + 12) == 0x2a1f03e0,
+                "TRACE_CALLBACK_LOOP:$key")
+            return sessionCallTypeid(call, fn) ?: throw Invalid("TRACE_CALLBACK_GUARD:$key")
+        }
+
+
         fun managementCallbackTypeids(symbols: UltraKernelKallsymsTable,
             callbacks: Map<String, String>, origins: Map<String, UltraKernelResidentAbi.CallbackOrigin>): Map<String, Set<Int>> {
-            fun boundary(name: String) = symbols.offsetsOf(name).singleOrNull()
+            fun boundary(name: String) = symbols.memoryOffsetsOf(name).singleOrNull()
                 ?: throw Invalid("BOUNDARY:$name")
             val textStart = boundary("_stext")
             val textEnd = boundary("_etext")
@@ -910,6 +1175,7 @@ internal object UltraKernelBtf {
                     "tracepoint" -> {
                         val stub = "__probestub_$key"
                         for (entry in symbols.offsetsOf(stub)) ids += nativeTypeid(entry, expected, key)
+                        if (symbols.offsetsOf(stub).isEmpty()) ids += tracepointCallbackTypeid(symbols, key, expected)
                     }
                     "work" -> {
                         val layout = abi(setOf("work_struct.func", "work_struct.__size"), emptySet()).fields
@@ -930,14 +1196,14 @@ internal object UltraKernelBtf {
                                 ids += nativeTypeid(offset.toInt(), expected, key)
                             }
                         }
+                        if (ids.isEmpty()) ids += sessionCallbackTypeids(symbols,
+                            mapOf("work_struct.func" to expected.removePrefix("*"))).getValue("work_struct.func")
                     }
                     "rcu" -> {
                         requireBtf(key == "msu_uid_snapshot_reclaim_rcu" && origin.source == "call_rcu" &&
                             origin.parameterIndex == 1 && origin.secondarySource == "rcu_callback_t", "RCU_CALLBACK_ORIGIN:$key")
-                        for (index in types.indices.filter { types[it].kind == 12 && signature(it) == expected.removePrefix("*") })
-                            for (entry in symbols.offsetsOf(name(types[index].name)))
-                                if (entry >= textStart + 4 && entry.toLong() + 4 <= textEnd && entry % 4 == 0)
-                                    ids += nativeTypeid(entry, expected, key)
+                        ids += sessionCallbackTypeids(symbols,
+                            mapOf("callback_head.func" to expected.removePrefix("*"))).getValue("callback_head.func")
                     }
                     "internal" -> continue // Proven by the same payload object's call-site type, not this kernel.
                     else -> throw Invalid("MANAGEMENT_CALLBACK_ORIGIN:$key")

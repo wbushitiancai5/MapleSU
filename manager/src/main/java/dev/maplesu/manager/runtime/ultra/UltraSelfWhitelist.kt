@@ -3,9 +3,11 @@ package dev.maplesu.manager.runtime.ultra
 
 import android.content.Context
 import android.util.Log
-import dev.maplesu.manager.modules.UltraRootKeyStore
 
 internal const val SU_DELIVERY_INCOMPLETE = "ERR_SU_DELIVERY_INCOMPLETE"
+
+/** `KModErr::ERR_MODULE_STORAGE_NOT_FOUND`; a fresh environment has no uid-profile blob yet. */
+internal const val ERR_MODULE_STORAGE_NOT_FOUND = -19964
 
 /**
  * `su_auth` 读写的窄端口：生产实现是 [UltraRuntimeClient]，主机测试注入 fake。
@@ -18,6 +20,7 @@ interface SuAuthPort {
     val supportsUidProfiles: Boolean get() = false
     fun uidProfiles(): List<SuUidProfile>? = null
     fun uidProfileReadError(): String? = null
+    fun uidProfileReadReceipt(): NativeReceipt? = null
     fun setUidProfile(uid: Int, packageName: String, allow: Boolean): NativeReceipt =
         NativeReceipt.bridgeFailure("set_su_uid_profile", "SU_UID_PROFILE_UNSUPPORTED", null)
 
@@ -36,25 +39,18 @@ interface SuAuthPort {
 }
 
 /**
- * 「自白名单」：把管理器**自己**的包名写进 Ultra `su_auth`。
- *
- * <p>为什么必须这么做：A2 形态下 Lite 的根来自 Ultra `su_auth`，而普通卸载会清掉
- * `maplesu-ultra/rootKey`；重装后管理器既没有 key（问不了 SDK）、也不在白名单里
- * （没有 su），等于**永久失去根通道**。把自己写进白名单之后，即使 key 丢了，
- * [UltraSuChannel] 仍然能拿到 uid 0，从而读回 [UltraRecoveryKeyStore] 里的备份、
- * 完成恢复 —— 这是整条自愈链的前置条件。
- *
- * <p>代价必须说清楚：**等于给管理器自身一份常驻 root 能力**（Ultra 的 su_auth 是包名级
- * 预授权，没有逐次确认），调用方须向用户说明这项持久能力。
- *
- * <p>幂等纪律：先读快照，已在列表里就**不发** add（禁止重复添加）；写入后重新读取快照，目标条目存在才确认成功；读回失败与空列表分开记录。
+ * Explicitly maintains the Manager's own SU decision in the existing authority.
+ * Manager identity authenticates administration independently of this grant;
+ * standard su access still requires an applied full-UID decision and readback.
+ * Reads distinguish unavailable state from an empty list and never replay a
+ * committed decision merely because a later delivery/readback is pending.
  */
 object UltraSelfWhitelist {
 
     private const val TAG = "MapleSUUltraSelfWL"
 
     data class Result(
-        /** 快照是否确认目标条目存在；不代表无 key su 已验证。 */
+        /** 快照是否确认目标条目存在；不代表标准 su 已验证。 */
         val inList: Boolean,
         val added: Boolean,
         val alreadyPresent: Boolean,
@@ -65,6 +61,10 @@ object UltraSelfWhitelist {
         val failure: String? = null,
         /** Same add receipt, also retained when the later membership readback fails. */
         val receipt: NativeReceipt? = null,
+        /** Original authority detail for failure consumers; excluded from log summaries. */
+        val detail: String? = null,
+        /** Independent current UID read; the original write receipt stays in [receipt]. */
+        val readReceipt: NativeReceipt? = null,
     ) {
         val succeeded: Boolean get() = inList && listVerified && failure == null
 
@@ -73,7 +73,10 @@ object UltraSelfWhitelist {
             get() = "inList=$inList added=$added already=$alreadyPresent " +
                 "attempted=$attempted verified=$listVerified" +
                 (failure?.let { " failure=${suAuthLogCode(it)}" } ?: "") +
-                (receipt?.let { " ${it.authorizationDiagnosticSummary()}" } ?: "")
+                (receipt?.let { " ${it.authorizationDiagnosticSummary()}" } ?: "") +
+                (readReceipt?.takeUnless { it === receipt }?.let {
+                    " readReceipt=[${it.authorizationDiagnosticSummary()}]"
+                } ?: "")
 
         override fun toString(): String = "Result($summary)"
     }
@@ -152,12 +155,12 @@ object UltraSelfWhitelist {
     }
 
     /**
-     * Android 入口：用绑定 key 的 [client] 保证本应用在 `su_auth` 里。
+     * Android 入口：用绑定当前安装身份的 [client] 保证本应用在 `su_auth` 里。
      * 阻塞（JNI），必须在后台线程调用。
      */
     fun ensure(
         context: Context,
-        client: UltraRuntimeClient = UltraRuntimeClient { UltraRootKeyStore.read(context) },
+        client: UltraRuntimeClient = UltraRuntimeClient(),
         packageName: String = context.packageName,
         force: Boolean = false,
     ): Result {
@@ -189,14 +192,21 @@ object UltraSelfWhitelist {
 
     private fun ensureAuthority(context: Context, scope: UltraAuthorization.Scope): Result {
         val authority = dev.maplesu.manager.runtime.authorization.SuperuserControl.ensureManagerGrant(context, scope)
-        if (!authority.succeeded || !scope.current()) return Result(false, false, false, true, false,
-            authority.code ?: if (!scope.current()) "SU_AUTH_SCOPE_CHANGED" else "SU_AUTH_APPLY_PENDING")
+        return ensureAuthority(context, scope, authority, clientPort(scope.client))
+    }
+
+    internal fun ensureAuthority(context: Context, scope: UltraAuthorization.Scope,
+                                 authority: dev.maplesu.manager.runtime.authorization.SuperuserControl.Result,
+                                 port: SuAuthPort): Result {
+        if (!scope.current()) return Result(false, false, false, false, false, "SU_AUTH_SCOPE_CHANGED")
+        if (!authority.succeeded) return Result(false, false, false, true, false,
+            authority.code ?: "SU_AUTH_APPLY_PENDING", detail = authority.detail)
         val uid = context.applicationInfo.uid
-        val port = clientPort(scope.client)
         val profiles = port.uidProfiles()
+        val readReceipt = port.uidProfileReadReceipt()
         if (!scope.current()) return Result(false, false, false, false, false, "SU_AUTH_SCOPE_CHANGED")
         if (profiles == null) return Result(false, false, false, false, false,
-            port.uidProfileReadError() ?: "READ_FAILED")
+            port.uidProfileReadError() ?: "READ_FAILED", receipt = readReceipt, readReceipt = readReceipt)
         val present = profiles.any { it.uid == uid && it.allow }
         // Always synchronize this already-committed decision: list membership alone
         // does not establish the current installation's standard-su delivery.
@@ -204,7 +214,7 @@ object UltraSelfWhitelist {
             durableDecisionCommitted = true)
         return Result(attempt.decisionVerified && attempt.succeeded, added = !present && attempt.succeeded,
             alreadyPresent = present, attempted = true, listVerified = attempt.decisionVerified,
-            failure = attempt.error, receipt = attempt.receipt)
+            failure = attempt.error, receipt = attempt.receipt, readReceipt = attempt.readReceipt)
     }
 
     /** Reconfirm the sole authority before synchronizing standard-su delivery. */
@@ -224,15 +234,34 @@ object UltraSelfWhitelist {
         ensureCurrentAuthority(context, client, current)
 
     /** 把 [UltraRuntimeClient] 适配成 [SuAuthPort]（`snapshot()` 只在成功时返回列表）。 */
-    fun clientPort(client: UltraRuntimeClient): SuAuthPort = object : SuAuthPort {
+    fun clientPort(client: UltraRuntimeClient): SuAuthPort = clientPort(client) {}
+
+    internal fun clientPort(client: UltraRuntimeClient,
+                            onUidRead: (UltraRuntimeClient.SuUidProfilesSnapshot) -> Unit): SuAuthPort = object : SuAuthPort {
         override val supportsUidProfiles: Boolean = true
         private var profileReadError: String? = null
+        private var profileReadReceipt: NativeReceipt? = null
         override fun uidProfileReadError(): String? = profileReadError
+        override fun uidProfileReadReceipt(): NativeReceipt? = profileReadReceipt
         override fun uidProfiles(): List<SuUidProfile>? {
             val snapshot = client.suUidProfiles()
-            profileReadError = if (snapshot.ok) null else
+            profileReadReceipt = snapshot.receipt
+            onUidRead(snapshot)
+            if (snapshot.ok) {
+                profileReadError = null
+                return snapshot.profiles
+            }
+            // ERR_MODULE_STORAGE_NOT_FOUND (-19964) means the Ultra storage has no uid-profile
+            // blob yet, which is the state of a freshly installed environment. Upstream treats it
+            // as "nothing recorded" (runtime/ultra/authorization/su_allowlist_writer.cpp:57), so an
+            // empty list is reported instead of failing the whole allowlist refresh.
+            if (snapshot.receipt.sdkErrorCode == ERR_MODULE_STORAGE_NOT_FOUND) {
+                profileReadError = null
+                return emptyList()
+            }
+            profileReadError =
                 "SDK_UID_READ:${suAuthLogCode(snapshot.receipt.sdkError)}:${snapshot.receipt.sdkErrorCode}"
-            return snapshot.takeIf { it.ok }?.profiles
+            return null
         }
         override fun setUidProfile(uid: Int, packageName: String, allow: Boolean): NativeReceipt =
             client.setSuUidProfile(uid, packageName, allow)

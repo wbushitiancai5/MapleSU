@@ -15,11 +15,12 @@ import dev.maplesu.manager.ultrakernel.UltraKernelFlow
 import dev.maplesu.manager.ultrakernel.UltraKernelContextAssets
 import dev.maplesu.manager.modules.UltraRootKeyStore
 import dev.maplesu.manager.installer.RootScriptResult
+import dev.maplesu.manager.runtime.PageReadDeadline
 import dev.maplesu.manager.runtime.RootExecResult
 import dev.maplesu.manager.workmode.storage.AndroidModeSwitchDataPaths
 import dev.maplesu.manager.workmode.switch.CandidateResult
 import dev.maplesu.manager.workmode.switch.ModeSwitchHashes
-import dev.maplesu.manager.runtime.ultra.UltraInstallCredentials
+import dev.maplesu.manager.runtime.ultra.UltraInstallTransactions
 import dev.maplesu.manager.runtime.RootExec
 import dev.maplesu.manager.workmode.WorkMode
 import dev.maplesu.manager.workmode.control.ControlPaths
@@ -91,6 +92,11 @@ object ModeSwitchRuntime {
             val pinnedRoot = ModeSwitchRootPin(rootSession::ensureReady, rootSession::execute,
                 rootSession::uninstallUltra, rootSession::acquire, rootSession::release)
             val durableRoot: (String) -> RootExecResult = pinnedRoot::execute
+            val statusRoot: (String) -> RootExecResult = { script ->
+                PageReadDeadline.onWorker(PageReadDeadline.limitNanos(1_500L)) {
+                    pinnedRoot.observe(script) { RootExec.execute(appContext, it) }
+                }
+            }
             val authorizationRunner = dev.maplesu.manager.workmode.superuser.RootScriptRunner { script ->
                 val result = durableRoot(script)
                 dev.maplesu.manager.workmode.superuser.RootScriptResult(result.code, result.output)
@@ -105,10 +111,10 @@ object ModeSwitchRuntime {
             val pathsFor: (WorkMode) -> List<dev.maplesu.manager.workmode.storage.MoveEntry> = { mode ->
                 checkNotNull(frozenPaths) { "SWITCH_DATA_PATHS_NOT_FROZEN" }.entries(mode)
             }
-            val runtimeClient = client ?: buildClient(appContext, root, durableRoot)
+            val runtimeClient = client ?: buildClient(appContext, root, durableRoot, statusRoot)
             val ordinaryClient = if (client != null) runtimeClient else ServiceResumeModeSwitchClient(
                 runtimeClient, ServiceClientModeSwitchClient(appContext),
-            ) { hasServiceHistory(durableRoot) }
+            ) { hasServiceHistory(statusRoot) }
             val producers = buildMap<WorkMode, SwitchCandidateProducer> {
                 buildLiteProducer(appContext)?.let { put(WorkMode.LITE, it) }
                 put(WorkMode.KSU, KsuSwitchCandidateProducer(
@@ -180,9 +186,9 @@ object ModeSwitchRuntime {
                 dataPaths = pathsFor,
                 acquireLease = pinnedRoot::acquire,
                 releaseLease = pinnedRoot::release,
-                ultraCredentialFingerprint = { id -> UltraInstallCredentials.fingerprint(appContext, id) },
+                ultraCredentialFingerprint = { id -> UltraInstallTransactions.fingerprint(appContext, id) },
                 onInstallReceipt = { id, state, sha ->
-                    dev.maplesu.manager.runtime.ultra.UltraPendingInstallCredentialStore(appContext).observe(id, state, sha)
+                    dev.maplesu.manager.runtime.ultra.UltraInstallTransactions.observe(appContext, id, state, sha)
                 },
                 lifecycle = RootModeSwitchEnvironmentLifecycle(
                     ready = {
@@ -195,11 +201,7 @@ object ModeSwitchRuntime {
                         RootScriptResult(result.ok, result.code, result.output, result.detail)
                     },
                     dynamicPaths = pathsFor,
-                    uninstallUltra = {
-                        val key = UltraRootKeyStore.read(appContext)
-                        if (key.isNullOrBlank()) HookResult.failed("ULTRA_ENV_KEY_MISSING")
-                        else pinnedRoot.uninstallUltra(key)
-                    },
+                    uninstallUltra = { pinnedRoot.uninstallUltra() },
                 ),
                 normalBootUserland = {
                     val result = ensureNormalBootUserland(
@@ -287,6 +289,7 @@ object ModeSwitchRuntime {
         context: Context,
         appWorkRoot: File,
         runner: (String) -> RootExecResult,
+        statusRunner: (String) -> RootExecResult,
     ): UltraRootModeSwitchClient {
         val recovery = ModeSwitchSourceRecovery(
             assets = UltraKernelContextAssets(context),
@@ -302,6 +305,7 @@ object ModeSwitchRuntime {
         )
         return UltraRootModeSwitchClient(
             runner = runner,
+            statusRunner = statusRunner,
             workRoot = File(ControlPaths.ROOT),
             logger = { line -> Log.i(TAG, line) },
             // 导出目标只允许落在 App 自己的切换工作目录（facade 传入的文件都在这里）。
@@ -319,18 +323,19 @@ object ModeSwitchRuntime {
             runCatching {
                 val flow = UltraKernelFlow(context)
                 val artifact = if (input.partition == "init_boot")
-                    requireNotNull(input.initBootArtifact) { "ULTRA_INIT_PAIRED_BOOT_REQUIRED" } else null
-                if (artifact != null) check(input.targetBootSha256 == ModeSwitchHashes.sha256(artifact.targetBoot)) {
-                    "ULTRA_KERNEL_INIT_BOOT_TARGET_CHANGED"
-                }
+                    requireNotNull(input.initBootArtifact ?: UltraKernelFlow.initBootArtifact(context, input.kmi)) {
+                        "ULTRA_INIT_KMI_COMPONENT_MISSING:${input.kmi}"
+                    } else null
+                if (artifact != null) dev.maplesu.manager.installer.UltraInitBootInstallTarget.requireCompatible(
+                    artifact, input.kernelRelease, input.targetBootSha256)
                 val prepared = flow.prepareTarget(input.baselineImage,
-                    UltraInstallCredentials.forCandidate(context), null, artifact, input.deploymentNamespace) { Log.i(TAG, it) }
+                    null, artifact, input.deploymentNamespace) { Log.i(TAG, it) }
                 val built = flow.candidateForInstall(input.baselineImage, prepared)
                 check(built.partition == input.partition) { "ULTRA_KERNEL_CANDIDATE_PARTITION_MISMATCH" }
                 val image = fullSizeSwitchCandidate(built.image, File(input.workDir, "ultra-candidate.img"),
                     input.baselineImage.length())
                 val sha256 = ModeSwitchHashes.sha256(image)
-                UltraInstallCredentials.retainCandidate(context, image, sha256, prepared.credential, input.switchId)
+                UltraInstallTransactions.retainCandidate(context, image, sha256, input.switchId)
                 CandidateResult(image, sha256, image.length(),
                     structureEvidence = "ultra-kernel:${built.kernelRelease}")
             }.getOrElse { error ->

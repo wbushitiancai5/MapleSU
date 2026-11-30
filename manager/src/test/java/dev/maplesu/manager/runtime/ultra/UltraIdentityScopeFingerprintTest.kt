@@ -9,7 +9,7 @@ class UltraIdentityScopeFingerprintTest {
     @Test fun ownerCacheBelongsToFullUidEpochHostBootAndActivation() {
         fun fingerprint(value: UltraRuntimeClient.ManagerOwnerIdentity? = owner,
                         boot: String? = "boot-one", activation: Int = 1) =
-            UltraInstalledIdentityProbe.identityFingerprint(null, value, boot, activation)
+            UltraInstalledIdentityProbe.identityFingerprint(value, boot, activation)
         val first = fingerprint()
         assertNotNull(first)
         assertEquals(first, fingerprint())
@@ -21,4 +21,6 @@ class UltraIdentityScopeFingerprintTest {
         assertNull(fingerprint(value = null))
         assertNull(fingerprint(boot = null))
     }
+
+
 }

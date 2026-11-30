@@ -5,7 +5,6 @@
 #include "native_sdk.h"
 #include "preinit.h"
 #include "manager_resident_host.h"
-#include "manager_claim_abi.h"
 #if MSU_INIT_BRIDGE_CFI_LEGACY
 #include "native_legacy_cfi.h"
 #endif
@@ -30,8 +29,10 @@
 #endif
 
 typedef unsigned long uptr;
+#ifndef MSU_BOOT_SDK_NATIVE
 typedef unsigned int u32;
 typedef unsigned long long u64;
+#endif
 struct kprobe;
 struct pt_regs;
 #ifdef MSU_BOOT_SDK_NATIVE
@@ -86,9 +87,18 @@ static noinline void msu_sdk_legacy_invoke(uptr target, const void *packet, void
     msu_sdk_call_template(target, packet, reply);
 }
 static void (*volatile msu_sdk_legacy_call)(uptr, const void *, void *) = msu_sdk_legacy_invoke;
+__ADDRESSABLE(msu_sdk_legacy_call);
 #endif
 
 static uptr (*lookup_name)(const char *);
+static MSU_PH_NOCFI uptr sdk_observation_entry(const char *name)
+{
+#if defined(MSU_BOOT_SDK_NATIVE) && MSU_INIT_BRIDGE_CFI_LEGACY
+    return msu_init_bridge_observation_entry(name);
+#else
+    return lookup_name(name);
+#endif
+}
 static int (*root_subject)(void);
 static int (*root_handover)(void);
 static long (*copy_in)(void *, const void *, unsigned long);
@@ -103,6 +113,9 @@ struct sdk_pgprot { uptr pgprot; };
 #define MSU_SDK_PGPROT struct sdk_pgprot
 #endif
 static void *(*allocate_range)(unsigned long, unsigned long, uptr, uptr,
+    unsigned int, MSU_SDK_PGPROT, unsigned long, int, const void *);
+static void *(*allocate_segmented_range)(unsigned long, unsigned long,
+    unsigned int, unsigned int, unsigned int, unsigned int, uptr, uptr,
     unsigned int, MSU_SDK_PGPROT, unsigned long, int, const void *);
 static void (*release)(const void *);
 #ifndef MSU_BOOT_SDK_NATIVE
@@ -127,10 +140,15 @@ static uptr native_execve, kernel_base, arena, avc_result;
 static uptr native_avc;
 #endif
 static unsigned char probe[MSU_BOOT_SDK_PROBE_BYTES] __attribute__((aligned(8)));
+#ifndef MSU_BOOT_SDK_NATIVE
+/* L3's separately selected historical control protocol. Native Ultra never
+ * generates, binds, compares or delivers this credential. */
 static char root_key[MSU_BOOT_SDK_KEY_BYTES + 1];
-static u32 state, control_busy, stage_busy;
+static char original_root_key[MSU_BOOT_SDK_KEY_BYTES + 1];
+static u32 stage_busy;
+#endif
+static u32 state, control_busy;
 #ifdef MSU_BOOT_SDK_NATIVE
-static char native_credential[MSU_BOOT_SDK_KEY_BYTES + 1];
 static int native_host_started;
 #endif
 static struct {
@@ -190,7 +208,9 @@ static u32 sdk_execve_offset, sdk_filldir_offset, sdk_audit_offset, sdk_seccomp_
 #define MSU_BS_KP_ADDR sdk_layout.kp_addr
 #define MSU_BS_REGS_PC sdk_layout.regs_pc
 struct stage { uptr address; u32 bytes, pages, written, quarantined; };
+#if MSU_BS_ENVIRONMENT || !defined(MSU_BOOT_SDK_NATIVE)
 static struct stage stages[64];
+#endif
 #if MSU_BS_ENVIRONMENT
 static void (*release_module)(const void *);
 static MSU_PH_NOCFI void sdk_module_free(const void *);
@@ -206,6 +226,7 @@ static uptr sdk_current_task(void)
     return task;
 #endif
 }
+#ifndef MSU_BOOT_SDK_NATIVE
 static uptr sdk_current_cred(void)
 {
 #ifdef MSU_BOOT_SDK_NATIVE
@@ -214,6 +235,7 @@ static uptr sdk_current_cred(void)
     return *(const volatile uptr *)(sdk_current_task() + MSU_BS_TASK_CRED);
 #endif
 }
+#endif
 static void zero(void *at, unsigned long bytes)
 {
     unsigned char *p = at;
@@ -286,6 +308,7 @@ int msu_boot_sdk_avc_redirect(struct pt_regs *regs)
 }
 /* Every request receives a fresh task cred before saved-ID replies are written.
  * The SDK also prepares its thread; this covers helper and fork boundaries. */
+#ifndef MSU_BOOT_SDK_NATIVE
 static MSU_PH_NOCFI int private_cred(void)
 {
     void *cred = prepare_cred();
@@ -303,6 +326,8 @@ static void reply(u64 value)
 {
     msu_sdk_store((unsigned char *)sdk_current_cred() + MSU_BS_CRED_SUID, value, 8);
 }
+#endif
+#if MSU_BS_ENVIRONMENT || !defined(MSU_BOOT_SDK_NATIVE)
 static struct stage *owned(uptr address)
 {
     unsigned int n;
@@ -320,6 +345,7 @@ static MSU_PH_NOCFI int discard(struct stage *s)
     zero(s, sizeof *s);
     return 0;
 }
+#endif
 #if MSU_BS_ENVIRONMENT
 /* SDK free_kernel_mem() calls module_memfree or execmem_free through a JIT,
  * not command 0x35. Retire gateway allocations here, so the ledger never holds a
@@ -334,6 +360,7 @@ static MSU_PH_NOCFI void sdk_module_free(const void *address)
     release_module(address);
 }
 #endif
+#ifndef MSU_BOOT_SDK_NATIVE
 struct sdk_legacy_scope {
     const struct maplesu_legacy_hook_provider *provider;
     void *lease;
@@ -641,7 +668,7 @@ delivery_failed:
     if (scope.lease) legacy_provider_put(scope.lease);
     return MAPLESU_REQUEST_STATUS_FAULT;
 }
-
+#endif
 #ifdef MSU_BOOT_SDK_NATIVE
 static long preinit_original_execve(const void *args)
 {
@@ -653,10 +680,12 @@ static MSU_PH_NOCFI __attribute__((__noinline__)) long sdk_execve(const void *ar
 {
     const uptr *syscall = args;
     uptr filename = syscall[0];
+#ifndef MSU_BOOT_SDK_NATIVE
     unsigned char packet[MSU_BOOT_SDK_PACKET_BYTES];
+    unsigned int n, bound_difference = 0, original_difference = 0;
+    const char *packet_key;
     u64 result;
     int matched;
-#ifndef MSU_BOOT_SDK_NATIVE
     int error;
 #endif
 #ifdef MSU_BOOT_SDK_NATIVE
@@ -669,7 +698,7 @@ static MSU_PH_NOCFI __attribute__((__noinline__)) long sdk_execve(const void *ar
      * Never turn a bit-55 kernel address into a user address. */
     if (!(filename & (1ULL << 55))) filename &= 0x00ffffffffffffffULL;
 #ifdef MSU_BOOT_SDK_NATIVE
-    /* Same host for Manager identity and owner-v3; short native names do not
+    /* Current-task v3 only; short native names do not
      * require an 86-byte readable user mapping. */
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == MSU_BOOT_SDK_READY) {
         unsigned int length;
@@ -678,27 +707,31 @@ static MSU_PH_NOCFI __attribute__((__noinline__)) long sdk_execve(const void *ar
             if (!owner_name[length]) {
                 int owner_request = length == 84 &&
                     !memcmp(owner_name, MAPLESU_OWNER_ENVELOPE_PREFIX, MAPLESU_OWNER_ENVELOPE_PREFIX_BYTES);
-                int identity_request = msu_manager_claim_address(owner_name, length) != 0;
-                if (owner_request || identity_request) {
+                if (owner_request) {
                     int result = msu_manager_resident_dispatch(owner_name);
                     zero(owner_name, sizeof owner_name);
-                    if (owner_request) return result;
-                    return msu_sdk_call_original(native_execve, args);
+                    return result;
                 }
                 break;
             }
         }
         zero(owner_name, sizeof owner_name);
     }
-#endif
+    return msu_sdk_call_original(native_execve, args);
+#else
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != MSU_BOOT_SDK_READY ||
         copy_in(packet, (const void *)filename, MSU_BOOT_SDK_KEY_BYTES))
         return msu_sdk_call_original(native_execve, args);
     /* Do not require an 85-byte readable range for a native pathname. */
-    for (unsigned int n = 0; n < MSU_BOOT_SDK_KEY_BYTES; ++n)
-        if (packet[n] != (unsigned char)root_key[n]) return msu_sdk_call_original(native_execve, args);
+    for (n = 0; n < MSU_BOOT_SDK_KEY_BYTES; ++n) {
+        bound_difference |= packet[n] ^ (unsigned char)root_key[n];
+        original_difference |= packet[n] ^ (unsigned char)original_root_key[n];
+    }
+    if (!bound_difference) packet_key = root_key;
+    else if (!original_difference) packet_key = original_root_key;
+    else return msu_sdk_call_original(native_execve, args);
     if (copy_in(packet + 48, (const void *)(filename + 48), sizeof packet - 48)) return -14;
-    matched = msu_sdk_decode(packet, root_key);
+    matched = msu_sdk_decode(packet, packet_key);
     if (matched != 1) return -22;
     if (packet[66] == MAPLESU_REQUEST_SELECTOR_FLAG && packet[67] == MAPLESU_REQUEST_SELECTOR_SUB) {
         uptr request_user = (uptr)msu_sdk_le(packet + 76, 8);
@@ -708,19 +741,14 @@ static MSU_PH_NOCFI __attribute__((__noinline__)) long sdk_execve(const void *ar
     if (private_cred()) return -12;
     if (!take(&stage_busy)) { reply((u64)-19999); return -16; }
     result = dispatch(packet);
-#ifndef MSU_BOOT_SDK_NATIVE
     /* Only L3 has a private marker to hand over; the native bridge does not
      * claim or emulate that provider. Legacy JIT result remains unchanged. */
     error = root_handover();
     if (error) result = (u64)-19999;
-#endif
     reply(result);
     __atomic_store_n(&stage_busy, 0, __ATOMIC_RELEASE);
     zero(packet, sizeof packet);
-#ifndef MSU_BOOT_SDK_NATIVE
     return error ? error : -2;
-#else
-    return -2;
 #endif
 }
 __attribute__((__noinline__)) int msu_boot_sdk_pre(struct kprobe *p, struct pt_regs *regs)
@@ -742,9 +770,10 @@ static MSU_PH_NOCFI int sdk_image_qualified(void)
     static const unsigned char expected[] = MSU_BS_KERNEL_NOTES;
     unsigned char observed[MSU_BS_KERNEL_NOTES_BYTES];
     uptr begin = lookup_name("__start_notes"), end = lookup_name("__stop_notes");
+    unsigned int n;
     if (!begin || end <= begin || end - begin != sizeof(expected) ||
         read_kernel(observed, (const void *)begin, sizeof(observed))) return 0;
-    for (unsigned int n = 0; n < sizeof(expected); ++n)
+    for (n = 0; n < sizeof(expected); ++n)
         if (observed[n] != expected[n]) return 0;
     return 1;
 #else
@@ -758,20 +787,21 @@ MSU_PH_NOCFI __attribute__((__noinline__)) int msu_boot_sdk_allocator_pre(struct
 {
     const uptr *args = (const void *)regs;
     uptr owner = __atomic_load_n(&sdk_allocator_owner, __ATOMIC_ACQUIRE);
+    unsigned int n;
     (void)p;
     if (!owner || owner != sdk_current_task() || !args || args[0] != MSU_BS_PAGE_BYTES) return 0;
     if (__atomic_add_fetch(&sdk_allocator_hits, 1, __ATOMIC_RELAXED) == 1) {
-        for (unsigned int n = 0; n < 8; ++n) sdk_allocator_args[n] = args[n];
+        for (n = 0; n < 8; ++n) sdk_allocator_args[n] = args[n];
         if (sdk_allocator_segmented) {
             uptr stack[4];
-            /* BTF qualifies this 13-argument ABI and pt_regs.sp at slot 31.
-             * Observe a whole one-page allocation; never call this vendor ABI. */
+            /* The qualified 13-argument ABI has pt_regs.sp at slot 31.
+             * Observe a whole one-page allocation before the arena call. */
             if (args[2] || args[3] != 1 || args[4] || args[5] != 1 ||
                 !args[31] || read_kernel(stack, (const void *)args[31], sizeof stack)) {
                 sdk_allocator_args[1] = 0;
             } else {
                 sdk_allocator_args[2] = args[6]; sdk_allocator_args[3] = args[7];
-                for (unsigned int n = 0; n < 4; ++n) sdk_allocator_args[n + 4] = stack[n];
+                for (n = 0; n < 4; ++n) sdk_allocator_args[n + 4] = stack[n];
             }
         }
     }
@@ -841,7 +871,9 @@ clear:
 static MSU_PH_NOCFI int configure(const struct msu_boot_sdk_layout *layout)
 {
     struct msu_sdk_vm vm;
+#ifndef MSU_BOOT_SDK_NATIVE
     unsigned char header[64];
+#endif
     unsigned int kallsyms;
     unsigned long image_bytes;
     uptr allocator, sampler, range, observe_range, cred;
@@ -868,14 +900,27 @@ static MSU_PH_NOCFI int configure(const struct msu_boot_sdk_layout *layout)
      * allocator directly. The helper qualifies its ABI before setting this bit. */
     sampler = layout->allocator_noprof & MSU_BOOT_SDK_ALLOCATOR_USER_SAMPLE ?
         lookup_name(layout->allocator_noprof & MSU_BOOT_SDK_ALLOCATOR_NOPROF ? "vmalloc_user_noprof" : "vmalloc_user") : allocator;
-    observe_range = layout->allocator_noprof & MSU_BOOT_SDK_ALLOCATOR_SEGMENTED ?
-        lookup_name(layout->allocator_noprof & MSU_BOOT_SDK_ALLOCATOR_NOPROF ? "___vmalloc_node_range_noprof" : "___vmalloc_node_range") : range;
+    observe_range = sdk_observation_entry(layout->allocator_noprof &
+        (MSU_BOOT_SDK_ALLOCATOR_INNER | MSU_BOOT_SDK_ALLOCATOR_SEGMENTED) ?
+        (layout->allocator_noprof & MSU_BOOT_SDK_ALLOCATOR_NOPROF ? "___vmalloc_node_range_noprof" : "___vmalloc_node_range") :
+        (layout->allocator_noprof & MSU_BOOT_SDK_ALLOCATOR_NOPROF ? "__vmalloc_node_range_noprof" : "__vmalloc_node_range"));
     if (!allocator || !sampler || !range || !observe_range) return -95;
+#ifdef MSU_BOOT_SDK_NATIVE
+    /* The final ARM64 mapping can omit the boot header before _stext. Only
+     * the live image bounds are needed; neither boundary is a callable. */
+    sdk_config_stage = MSU_BS_CONFIG_IMAGE_HEADER;
+    {
+        uptr image_end = lookup_name("_end");
+        if (image_end <= kernel_base || image_end - kernel_base > (1UL << 32)) return -95;
+        image_bytes = image_end - kernel_base;
+    }
+#else
     sdk_config_stage = MSU_BS_CONFIG_IMAGE_READ;
     if (read_kernel(header, (const void *)kernel_base, sizeof header)) return -14;
     sdk_config_stage = MSU_BS_CONFIG_IMAGE_HEADER;
     image_bytes = msu_sdk_le(header + 16, 8);
     if (msu_sdk_le(header + 56, 4) != 0x644d5241u || !image_bytes || image_bytes > (1UL << 32)) return -95;
+#endif
     sdk_config_stage = MSU_BS_CONFIG_KALLSYMS;
     if (msu_sdk_metadata_offset(kernel_base, lookup_name("kallsyms_lookup_name"), &kallsyms)) return -95;
     /* ARM64 kernel pointers can carry a top-byte allocation tag. Classify by
@@ -900,7 +945,15 @@ static MSU_PH_NOCFI int configure(const struct msu_boot_sdk_layout *layout)
     }
 #endif
     sdk_layout = *layout; sdk_vm = vm; sdk_kallsyms = kallsyms;
-    allocate = (void *)allocator; allocate_range = (void *)range;
+    allocate = (void *)allocator;
+    if ((layout->allocator_noprof & (MSU_BOOT_SDK_ALLOCATOR_INNER | MSU_BOOT_SDK_ALLOCATOR_SEGMENTED)) ==
+        (MSU_BOOT_SDK_ALLOCATOR_INNER | MSU_BOOT_SDK_ALLOCATOR_SEGMENTED)) {
+        allocate_segmented_range = (void *)range;
+        allocate_range = 0;
+    } else {
+        allocate_range = (void *)range;
+        allocate_segmented_range = 0;
+    }
     sdk_config_stage = MSU_BS_CONFIG_NONE;
     sdk_dynamic_ready = 1;
     return 0;
@@ -924,7 +977,9 @@ static MSU_PH_NOCFI int bootstrap(void)
 #else
     uptr legacy_carrier;
 #endif
+#ifndef MSU_BOOT_SDK_NATIVE
     long delta;
+#endif
     int error = -34, audit_published = 0;
     /* No replacement key or second allocation is issued after uncertain work. */
     if (state != MSU_BOOT_SDK_EMPTY) return bootstrap_error;
@@ -964,8 +1019,15 @@ static MSU_PH_NOCFI int bootstrap(void)
         error = -14; goto failed;
     }
     prot.pgprot = prot_flag ? sdk_vm.prot_set : sdk_vm.prot;
-    arena = (uptr)allocate_range(MSU_BS_PAGE_BYTES * (unsigned long)MSU_BS_ARENA_PAGES, sdk_vm.align,
-        start, end, sdk_vm.gfp, prot, 0, -1, (const void *)bootstrap);
+    if ((sdk_layout.allocator_noprof & (MSU_BOOT_SDK_ALLOCATOR_INNER | MSU_BOOT_SDK_ALLOCATOR_SEGMENTED)) ==
+        (MSU_BOOT_SDK_ALLOCATOR_INNER | MSU_BOOT_SDK_ALLOCATOR_SEGMENTED)) {
+        arena = (uptr)allocate_segmented_range(MSU_BS_PAGE_BYTES * (unsigned long)MSU_BS_ARENA_PAGES,
+            sdk_vm.align, 0, MSU_BS_ARENA_PAGES, 0, MSU_BS_ARENA_PAGES,
+            start, end, sdk_vm.gfp, prot, 0, -1, (const void *)bootstrap);
+    } else {
+        arena = (uptr)allocate_range(MSU_BS_PAGE_BYTES * (unsigned long)MSU_BS_ARENA_PAGES, sdk_vm.align,
+            start, end, sdk_vm.gfp, prot, 0, -1, (const void *)bootstrap);
+    }
     if (!arena) { error = -12; goto failed; }
 #endif
     metadata = (void *)(arena + MSU_BS_PAGE_BYTES);
@@ -975,19 +1037,13 @@ static MSU_PH_NOCFI int bootstrap(void)
 #else
     if (msu_sdk_metadata_offset(kernel_base, (uptr)metadata, &offset)) goto failed;
 #endif
+#ifndef MSU_BOOT_SDK_NATIVE
     delta = (long)((uptr)metadata - (arena + ((uptr)msu_sdk_call_blr - (uptr)MSU_SDK_CODE_START)));
-#ifdef MSU_BOOT_SDK_NATIVE
-    for (n = 0; n < sizeof native_credential; ++n) root_key[n] = native_credential[n];
-#else
     random_bytes(random, sizeof random);
     for (n = 0; n < sizeof random; ++n) root_key[n] = alphabet[random[n] % 62];
     zero(random, sizeof random);
-#endif
+    for (n = 0; n < sizeof original_root_key; ++n) original_root_key[n] = root_key[n];
     if (msu_sdk_bind_key(root_key, delta)) { error = -22; goto failed; }
-#ifdef MSU_BOOT_SDK_NATIVE
-    if (memcmp(root_key, native_credential, MSU_BOOT_SDK_KEY_BYTES)) {
-        error = -22; goto failed;
-    }
 #endif
 #if defined(MSU_BOOT_SDK_NATIVE) && MSU_INIT_BRIDGE_CFI_LEGACY
     /* Keep the linked code/checker identities. Only owned data pages clear. */
@@ -1005,7 +1061,12 @@ static MSU_PH_NOCFI int bootstrap(void)
     msu_sdk_store(metadata + MAPLESU_APPEND64_LOOKUP, sdk_kallsyms, 8);
 #endif
     for (n = 0; n < 6; ++n) metadata[8 + n] = (const unsigned char[]){'/','d','a','t','a','/'}[n];
+#ifdef MSU_BOOT_SDK_NATIVE
+    error = msu_init_bridge_deployment_namespace((char *)metadata + 14);
+    if (error && error != -EOPNOTSUPP) goto failed;
+#else
     for (n = 0; n < 16; ++n) metadata[14 + n] = root_key[n];
+#endif
     for (n = 0; n < 5; ++n) metadata[30 + n] = (const unsigned char[]){'/','i','n','i','t'}[n];
 #if MSU_BS_ENVIRONMENT
     if (sdk_layout.environment) {
@@ -1045,6 +1106,14 @@ static MSU_PH_NOCFI int bootstrap(void)
         avc_result = arena + avc_at + (msu_sdk_avc_result - msu_sdk_avc_template);
         msu_sdk_store(metadata + 36, sdk_execve_offset, 4);
         metadata[40] = MSU_BS_EXECVE_REG; metadata[41] = MSU_BS_EXECVE_CHAR;
+#ifdef MSU_BOOT_SDK_NATIVE
+        {
+            unsigned int filename;
+            error = msu_init_bridge_environment_filename(&filename);
+            if (error) goto failed;
+            metadata[41] = filename;
+        }
+#endif
         msu_sdk_store(metadata + 42, offset, 4);
         msu_sdk_store(metadata + 46, (branch_delta + 4) / 4, 2);
         msu_sdk_store(metadata + 48, sdk_filldir_offset, 4);
@@ -1069,11 +1138,10 @@ static MSU_PH_NOCFI int bootstrap(void)
     native_host_started = 1;
     error = msu_init_bridge_host_start(kernel_base, metadata,
 #if MSU_INIT_BRIDGE_CFI_LEGACY
-        MAPLESU_APPEND64_BYTES,
+        MAPLESU_APPEND64_BYTES);
 #else
-        audit_published ? MAPLESU_LEGACY_METADATA_AUDIT_BYTES : MAPLESU_LEGACY_METADATA_V2_BYTES,
+        audit_published ? MAPLESU_LEGACY_METADATA_AUDIT_BYTES : MAPLESU_LEGACY_METADATA_V2_BYTES);
 #endif
-        root_key);
     if (error) goto failed;
 #endif
     *(const char **)(probe + MSU_BS_KP_NAME) = "__arm64_sys_execve";
@@ -1082,9 +1150,17 @@ static MSU_PH_NOCFI int bootstrap(void)
     if (error) goto failed;
     probe_installed = 1;
 #if defined(MSU_BOOT_SDK_NATIVE) && MSU_INIT_BRIDGE_CFI_LEGACY
-    /* kprobe exposes an implementation PC; native_execve stays canonical. */
-    if (!msu_legacy_probe_matches(native_execve, *(uptr *)(probe + MSU_BS_KP_ADDR))) {
-        error = -ESTALE; goto failed;
+    /* Keep the kernel probe identity separate from the compiler-owned typed
+     * callable entry stored in native_execve. Accept only the exact body/BTI. */
+    {
+        uptr entry = sdk_observation_entry("__arm64_sys_execve");
+        uptr probed = *(uptr *)(probe + MSU_BS_KP_ADDR);
+        u32 instruction;
+        if (!entry || (probed != entry && (probed != entry + 4 ||
+            read_kernel(&instruction, (const void *)entry, sizeof instruction) ||
+            (instruction != 0xd503245fU && instruction != 0xd50324dfU)))) {
+            error = -ESTALE; goto failed;
+        }
     }
 #else
     if (*(uptr *)(probe + MSU_BS_KP_ADDR) != native_execve &&
@@ -1118,7 +1194,10 @@ failed:
         arena = 0;
     }
     avc_result = 0;
+#ifndef MSU_BOOT_SDK_NATIVE
     zero(root_key, sizeof root_key);
+    zero(original_root_key, sizeof original_root_key);
+#endif
     bootstrap_error = error;
     __atomic_store_n(&state, MSU_BOOT_SDK_FAILED, __ATOMIC_RELEASE);
     return error;
@@ -1128,6 +1207,7 @@ MSU_PH_NOCFI long msu_boot_sdk_control(uptr user)
 {
     struct msu_boot_sdk_request request;
     struct msu_boot_sdk_layout layout;
+    unsigned int n;
     int error;
     if (!root_subject || !root_subject()) return -1;
     if (!take(&control_busy)) return -16;
@@ -1135,7 +1215,7 @@ MSU_PH_NOCFI long msu_boot_sdk_control(uptr user)
     if (error) goto out;
     if (request.version != MSU_BOOT_SDK_VERSION || request.reserved ||
         request.command > MSU_BOOT_SDK_CONFIGURE) error = -22;
-    for (unsigned int n = 0; n < sizeof request.padding; ++n)
+    for (n = 0; n < sizeof request.padding; ++n)
         if (request.padding[n]) error = -22;
     if (!error && request.command == MSU_BOOT_SDK_CONFIGURE) {
         if (copy_in(&layout, (const void *)(user + sizeof request), sizeof layout)) error = -14;
@@ -1159,9 +1239,11 @@ MSU_PH_NOCFI long msu_boot_sdk_control(uptr user)
     request.padding[3] = (unsigned char)sdk_config_stage;
     request.padding[4] = 1; /* qualified inner allocator variant selection */
     request.padding[5] = 1; /* qualified vmalloc_user sampler selection */
-    request.padding[6] = 1; /* BTF-qualified 13-argument segmented observer */
+    request.padding[6] = MSU_BOOT_SDK_SEGMENTED_OBSERVER | MSU_BOOT_SDK_SEGMENTED_CALLABLE;
+#ifndef MSU_BOOT_SDK_NATIVE
     if (!error && request.state == MSU_BOOT_SDK_READY)
-        for (unsigned int n = 0; n < sizeof root_key; ++n) request.key[n] = root_key[n];
+        for (n = 0; n < sizeof root_key; ++n) request.key[n] = root_key[n];
+#endif
     error = copy_out((void *)user, &request, sizeof request) ? -14 : 0;
     zero(&request, sizeof request);
 out:
@@ -1182,12 +1264,21 @@ MSU_PH_NOCFI int msu_boot_sdk_init(uptr (*lookup)(const char *), int (*subject)(
     RESOLVE(allocate, "vmalloc");
     RESOLVE(allocate_range, "__vmalloc_node_range");
 #endif
+#if MSU_BS_STATIC_BOOTSTRAP
     if (!allocate || !allocate_range) {
         RESOLVE(allocate, "vmalloc"); RESOLVE(allocate_range, "__vmalloc_node_range");
         if (!allocate || !allocate_range) {
             RESOLVE(allocate, "vmalloc_noprof"); RESOLVE(allocate_range, "__vmalloc_node_range_noprof");
         }
     }
+#else
+    /* CONFIGURE selects and qualifies the callable range ABI. A target with
+     * only the segmented inner entry has no nine-argument range to bind here. */
+    if (!allocate) {
+        RESOLVE(allocate, "vmalloc");
+        if (!allocate) RESOLVE(allocate, "vmalloc_noprof");
+    }
+#endif
     RESOLVE(release, "vfree");
 #ifndef MSU_BOOT_SDK_NATIVE
     RESOLVE(random_bytes, "get_random_bytes");
@@ -1212,7 +1303,7 @@ MSU_PH_NOCFI int msu_boot_sdk_init(uptr (*lookup)(const char *), int (*subject)(
     }
 #if MSU_BS_ENVIRONMENT
     native_avc = lookup_name("avc_denied");
-#if MSU_BS_EXECMEM_FREE
+#if defined(MSU_BS_EXECMEM_FREE) && MSU_BS_EXECMEM_FREE
     RESOLVE(release_module, "execmem_free");
 #else
     RESOLVE(release_module, "module_memfree");
@@ -1221,7 +1312,10 @@ MSU_PH_NOCFI int msu_boot_sdk_init(uptr (*lookup)(const char *), int (*subject)(
     if (!release_module) RESOLVE(release_module, "module_memfree");
 #endif
 #undef RESOLVE
-    if (!copy_in || !copy_out || !read_kernel || !write_kernel || !allocate || !allocate_range || !release ||
+    if (!copy_in || !copy_out || !read_kernel || !write_kernel || !allocate || !release ||
+#if MSU_BS_STATIC_BOOTSTRAP
+        !allocate_range ||
+#endif
         !memory_ro || !memory_rw || !memory_x || !memory_nx || !flush_code ||
         !prepare_cred || !commit_cred || !hold_cred || !drop_cred || !native_execve || !kernel_base
 #ifndef MSU_BOOT_SDK_NATIVE
@@ -1232,24 +1326,21 @@ MSU_PH_NOCFI int msu_boot_sdk_init(uptr (*lookup)(const char *), int (*subject)(
     return 0;
 }
 #ifdef MSU_BOOT_SDK_NATIVE
-int msu_boot_sdk_native_start(const struct msu_boot_sdk_layout *layout,
-    const char credential[MSU_BOOT_SDK_KEY_BYTES])
+int msu_boot_sdk_native_start(const struct msu_boot_sdk_layout *layout)
 {
-    unsigned int n;
     int error;
+#if MSU_INIT_BRIDGE_CFI_KCFI
+    u32 hash;
+#endif
 
     if (!in_task() || in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
     if (state != MSU_BOOT_SDK_EMPTY || sdk_dynamic_ready) return -EBUSY;
-    if (!layout || !credential) return -EINVAL;
-    for (n = 0; n < MSU_BOOT_SDK_KEY_BYTES; ++n) {
-        unsigned char c = credential[n];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')))
-            return -EINVAL;
-    }
+    if (!layout) return -EINVAL;
 #if MSU_INIT_BRIDGE_CFI_KCFI
-    /* Keep the compiler-owned hash and reject other prefix placements. */
-    if (MSU_SDK_CODE_ENTRY != 4 || cfi_get_offset() != 4 ||
-        !cfi_get_func_hash((void *)msu_sdk_call_template)) return -EOPNOTSUPP;
+    /* Read the compiler-owned ARM64 type word without newer cfi.h helpers. */
+    if (MSU_SDK_CODE_ENTRY != sizeof(hash) ||
+        copy_from_kernel_nofault(&hash, MSU_SDK_CODE_START, sizeof(hash)) ||
+        !hash) return -EOPNOTSUPP;
 #elif MSU_INIT_BRIDGE_CFI_NONE
     /* A naturally uninstrumented target has no copied CFI prefix. */
     if (MSU_SDK_CODE_ENTRY != 0) return -EOPNOTSUPP;
@@ -1262,11 +1353,8 @@ int msu_boot_sdk_native_start(const struct msu_boot_sdk_layout *layout,
 #endif
     error = msu_boot_sdk_init(msu_init_bridge_checked_lookup, NULL, NULL);
     if (error) return error;
-    memcpy(native_credential, credential, MSU_BOOT_SDK_KEY_BYTES);
-    native_credential[MSU_BOOT_SDK_KEY_BYTES] = 0;
     error = configure(layout);
     if (!error) error = bootstrap();
-    memzero_explicit(native_credential, sizeof native_credential);
     return error;
 }
 

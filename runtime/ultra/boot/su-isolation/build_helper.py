@@ -2,15 +2,13 @@
 from pathlib import Path
 import argparse, hashlib, io, json, struct, subprocess, sys
 from elftools.elf.elffile import ELFFile
-import os
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tools"))
-from native_toolchain import ndk_bin, ndk_home
 
-ROOT = Path(__file__).resolve().parents[4]
+REPO = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
 PIN = '02cf4ae01842dd34685c1300cc6316488a0304197faa1ff29e990cb50c611778'
-TOOLS = ndk_bin(ndk_home())
-sys.path.insert(0, str(ROOT/'scripts'))
+sys.path.insert(0, str(REPO/'tools'))
+from native_toolchain import ndk_home, ndk_bin, tool
+sys.path.insert(0, str(REPO/'scripts'))
 from policy_backend_identity import describe_backend, write_identity
 sha=lambda b:hashlib.sha256(b).hexdigest()
 
@@ -21,9 +19,14 @@ def branch(source,target):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--root',type=Path,default=REPO,help='Repository containing the pinned historical helper')
+    p.add_argument('--ndk',type=Path)
     p.add_argument('--backend',required=True,type=Path)
     p.add_argument('--out',required=True,type=Path)
     a=p.parse_args();out=a.out.resolve()
+    ROOT=a.root.resolve()
+    TOOLS=ndk_bin(ndk_home(a.ndk))
+    suffix='.exe' if sys.platform=='win32' else ''
     assert out.is_relative_to(HERE) and not out.exists()
     out.mkdir()
     source=ROOT/'runtime/maplesu-sdk/helper/autorun_bootstrap'
@@ -38,7 +41,6 @@ def main():
     assert original[old_at:old_at+old_entry['sh_size']]==old_entry.data()
     module=0x11cf50
     assert original[offset(module):offset(module)+33]==b'GEfQdKmhZSkuWJI2rs21JO39Xmp8XcZg\0'
-    root_key=meta['keyAddress'];assert root_key==0x2ca66
     rxid,rx=max(loads,key=lambda row:row[1]['p_vaddr']);assert rx['p_flags']==5
     start=(rx['p_vaddr']+max(rx['p_memsz'],len(original)-rx['p_offset'])+15)&~15
     backend=describe_backend(a.backend)
@@ -48,14 +50,14 @@ def main():
         assert name in exports and exports[name]['st_other']['visibility']=='STV_DEFAULT'
     commands=[]
     def run(name,*args):
-        argv=[str(TOOLS/(name + ('.exe' if os.name == 'nt' else ''))),*map(str,args)]
+        argv=[str(tool(TOOLS,name+suffix)),*map(str,args)]
         result=subprocess.run(argv,capture_output=True,text=True,timeout=60)
         commands.append(dict(command=argv,exitCode=result.returncode,stderr=result.stderr))
         (out/'commands.json').write_text(json.dumps(commands,indent=2)+'\n')
         assert result.returncode==0,result.stdout+result.stderr
     dyn=image.get_section_by_name('.dynsym');plt=image.get_section_by_name('.plt')['sh_addr']
     defs={dyn.get_symbol(r['r_info_sym']).name:plt+32+16*i for i,r in enumerate(image.get_section_by_name('.rela.plt').iter_relocations())}
-    defs.update(original_selinux_initializer=meta['originalSelinuxInitializer'],original_module_loader=meta['originalModuleLoader'],original_root_key=root_key,policy_ready_slot=meta['readySlot'],original_module_id=module,original_su_init_success=0xf5f14,original_su_init_error=0xf53fc)
+    defs.update(original_selinux_initializer=meta['originalSelinuxInitializer'],original_module_loader=meta['originalModuleLoader'],policy_ready_slot=meta['readySlot'],original_module_id=module,original_su_init_success=0xf5f14,original_su_init_error=0xf53fc)
     common=['--target=aarch64-linux-android21','-Oz','-ffreestanding','-fno-builtin','-fPIC','-fno-stack-protector','-fno-unwind-tables','-fno-asynchronous-unwind-tables','-Wall','-Wextra','-Werror']
     def link(target,sources,va,entry,identity):
         folder=out/target;folder.mkdir();write_identity(folder/'environment_backend_identity.h',identity)
@@ -102,7 +104,7 @@ def main():
     (out/'candidate-helper.elf').write_bytes(result)
     meta.update(helperSha256=sha(result),helperNormalizedSha256=sha(normalized),helperBuildId=build_id.hex(),helperBytes=len(result),backend=dict(backend,path=str(a.backend)))
     (out/'policy-entry.json').write_text(json.dumps(meta,indent=2)+'\n')
-    report=dict(schemaVersion=1,baselineHelperSha256=PIN,helperSha256=sha(result),helperNormalizedSha256=sha(normalized),helperBuildId=build_id.hex(),helperBytes=len(result),backend=dict(backend,path=str(a.backend)),keySlotPreserved=True,productionInputsModified=False,deviceAccess=False,baselinePolicyReproduced=True,policyEntryAddressesPreserved=True,dynamicMetadataPreserved=True,oldUnwindMetadataPreserved=True,newRuntime='paired backend DSO handles TLS and exception unwind; append contains C and tail/continuation adapters only',extension=dict(address=start,offset=at,bytes=len(extension),sha256=sha(extension)),patches=[dict(address=addr,offset=offset(addr),baselineHex=original[offset(addr):offset(addr)+len(code)].hex(),candidateHex=code.hex()) for addr,code in patches.items()],symbols={k:v for k,v in symbols.items() if k.startswith('maplesu_')},knownBoundaries=dict(packagesVectorStackOffset=0x40,controlStackOffset=0x58,writerErrorCleanup=0xf53fc,writerSuccess=0xf5f14,moduleAddress=module,keySlotAddress=root_key),sourceSha256={str(p):sha(p.read_bytes()) for p in (Path(__file__).resolve(),HERE/'helper_su_entry.S',HERE/'helper_su_loader.c',HERE/'helper_su_backend.cpp',HERE/'CMakeLists.txt')},status='candidate; callback replay, real DSO loading and device reboot acceptance pending')
+    report=dict(schemaVersion=1,baselineHelperSha256=PIN,helperSha256=sha(result),helperNormalizedSha256=sha(normalized),helperBuildId=build_id.hex(),helperBytes=len(result),backend=dict(backend,path=str(a.backend)),keySlotPreserved=True,productionInputsModified=False,deviceAccess=False,baselinePolicyReproduced=True,policyEntryAddressesPreserved=True,dynamicMetadataPreserved=True,oldUnwindMetadataPreserved=True,newRuntime='paired backend DSO handles TLS and exception unwind; append contains C and tail/continuation adapters only',extension=dict(address=start,offset=at,bytes=len(extension),sha256=sha(extension)),patches=[dict(address=addr,offset=offset(addr),baselineHex=original[offset(addr):offset(addr)+len(code)].hex(),candidateHex=code.hex()) for addr,code in patches.items()],symbols={k:v for k,v in symbols.items() if k.startswith('maplesu_')},knownBoundaries=dict(packagesVectorStackOffset=0x40,controlStackOffset=0x58,writerErrorCleanup=0xf53fc,writerSuccess=0xf5f14,moduleAddress=module),sourceSha256={str(p):sha(p.read_bytes()) for p in (Path(__file__).resolve(),HERE/'helper_su_entry.S',HERE/'helper_su_loader.c',HERE/'helper_su_backend.cpp',HERE/'CMakeLists.txt')},status='candidate; callback replay, real DSO loading and device reboot acceptance pending')
     (out/'build.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({k:report[k] for k in ('helperSha256','helperBytes','keySlotPreserved','baselinePolicyReproduced','status')},indent=2))
 

@@ -56,6 +56,9 @@ internal class UltraKernelOriginalRecovery(private val assets: UltraKernelAssetS
         return reverse(currentBoot, receipt, output, Source.PINNED_SPEC_REVERSE)
     }
 
+    /** Component migration prefers a complete image-owned baseline over a kernel-only archive. */
+    fun recoverImageBoundExactInput(currentBoot: File, output: File): Recovered? = exactEmbedded(currentBoot, output)
+
     /** Inspect only a complete installed image with a verified reversible spec. */
     fun installedSpec(currentBoot: File, receiptsDirectory: File): UltraKernelSpec? = runCatching {
         val receipt = matchingReceipt(currentBoot, receiptsDirectory, generatedOnly = false)
@@ -288,7 +291,12 @@ internal class UltraKernelOriginalRecovery(private val assets: UltraKernelAssetS
             val retained = File(output, "original.img")
             if (original.canonicalFile != retained.canonicalFile) original.copyTo(retained, overwrite = true)
             if (UltraKernelSpec.sha256(retained) == originalReceipt.baseBootSha) {
-                return Recovered(retained, Source.LOCAL_PREIMAGE, originalReceipt.kernelRelease)
+                val current = decode(currentBoot, BootImageInspector.inspect(currentBoot))
+                val deployment = UltraKernelDeploymentNamespace.fromLegacyInitPaths(
+                    originalReceipt.spec.patches.asSequence().map {
+                        current.copyOfRange(it.offset.toInt(), it.offset.toInt() + it.replacement.size)
+                    })
+                return Recovered(retained, Source.LOCAL_PREIMAGE, originalReceipt.kernelRelease, deployment)
             }
             return null
         }
@@ -312,7 +320,12 @@ internal class UltraKernelOriginalRecovery(private val assets: UltraKernelAssetS
         return runCatching {
             val receipt = matchingReceipt(currentBoot, receiptsDirectory, generatedOnly = true)
                 ?: pinnedReceipt(currentBoot, receiptsDirectory) ?: return null
-            originalKernel(decode(currentBoot, BootImageInspector.inspect(currentBoot)), receipt)?.let(::RecoveredKernel)
+            val current = decode(currentBoot, BootImageInspector.inspect(currentBoot))
+            val pristine = originalKernel(current, receipt) ?: return null
+            val deployment = UltraKernelDeploymentNamespace.fromLegacyInitPaths(receipt.spec.patches.asSequence().map {
+                current.copyOfRange(it.offset.toInt(), it.offset.toInt() + it.replacement.size)
+            })
+            RecoveredKernel(pristine, deployment)
         }.getOrNull()
     }
 
@@ -472,8 +485,11 @@ internal class UltraKernelOriginalRecovery(private val assets: UltraKernelAssetS
         val container = receipt.unsignedContainer ?: currentBoot
         val report = runCatching { BootImageInspector.inspect(container) }.getOrNull() ?: return null
         if (report.headerVersion !in 0..4) return null
-        val pristine = runCatching { originalKernel(decode(currentBoot, report), receipt) }
-            .getOrNull() ?: return null
+        val current = runCatching { decode(currentBoot, report) }.getOrNull() ?: return null
+        val pristine = runCatching { originalKernel(current, receipt) }.getOrNull() ?: return null
+        val deployment = UltraKernelDeploymentNamespace.fromLegacyInitPaths(receipt.spec.patches.asSequence().map {
+            current.copyOfRange(it.offset.toInt(), it.offset.toInt() + it.replacement.size)
+        })
         if (!kernelPreimageOnly) exactEmbedded(container, output)?.let { exact ->
             var proven = false
             var failure: Throwable? = null
@@ -508,7 +524,7 @@ internal class UltraKernelOriginalRecovery(private val assets: UltraKernelAssetS
             }
             if (!proveOriginal(original, receipt, File(output, "reverse-proof"),
                     requireOriginalContainer = !kernelPreimageOnly)) return null
-            Recovered(original, source, receipt.kernelRelease)
+            Recovered(original, source, receipt.kernelRelease, deployment)
         }.getOrElse { error ->
             if (error is IOException && error !is BootImageRebuilder.ValidationException) throw error
             null
@@ -592,7 +608,9 @@ internal class UltraKernelOriginalRecovery(private val assets: UltraKernelAssetS
                 !retained.isFile || retained.length() !in 1..UltraKernelSpec.MAX_SPEC_BYTES ||
                 UltraKernelSpec.sha256(retained) != specSha) return null
             val spec = UltraKernelSpec.read(retained)
-            if (!UltraKernelCredential.isValid(spec.key) || spec.kernelRelease != assetRelease ||
+            // Current generated specs have no Key; nonempty historical credentials keep their validation.
+            if ((spec.key.isNotEmpty() && !UltraKernelCredential.isValid(spec.key)) ||
+                spec.kernelRelease != assetRelease ||
                 spec.kernelRelease != text("kernelRelease") ||
                 spec.patches.size != primitive("patches")?.intOrNull) return null
             // This private asset is used solely to prove the original; it never enters the catalogue.

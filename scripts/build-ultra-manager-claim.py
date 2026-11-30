@@ -2,12 +2,14 @@
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-import gzip
+import lzma
 import hashlib
 import json
 import re
 import shutil
 import subprocess
+import sys
+import claim_current_sources as current_sources
 import time
 import uuid
 
@@ -15,11 +17,15 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from policy_btf_abi import Btf
 from policy_reference_abi import ReferenceAbi
+from policy_claim_routes import RAW_FAMILIES, inspect_selected_catalog
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "runtime/ultra/identity/kernel"
 KERNELS = ["android12-5.10", "android13-5.15", "android14-6.1",
            "android15-6.6", "android16-6.12", "android17-6.18"]
+CURRENT_SOURCE_SELECTION = None
+MODULE_ROUTE_BINDING = None
+MODULE_ROUTE_INPUTS = None
 KERNEL_618_SOURCE = None
 KERNEL_618_OBJTREE = None
 KERNEL_618_TOOLCHAIN = None
@@ -100,6 +106,16 @@ UID_CALLBACKS = {
     "msu_uid_snapshot_reclaim_work": "msu_uid_snapshot_reclaim_work",
     "msu_uid_gateway_dispatch.validate": "msu_management_validate_credentials",
 }
+BOOT_EVENTS_CALLBACKS = {
+    "file_operations.read": "boot_read", "file_operations.read_iter": "boot_read_iter",
+    "file_operations.release": "boot_release", "kprobe.pre_handler": "boot_read_pre",
+}
+BOOT_EVENTS_LAYOUTS = {
+    "file_operations": (4, {"owner": 6, "read": 8, "read_iter": 10, "release": 12}),
+    "kprobe": (14, {"symbol_name": 16, "pre_handler": 18}),
+    "kiocb": (20, {"ki_filp": 22, "ki_pos": 24, "ki_complete": 26, "ki_flags": 28}),
+    "iov_iter": (30, {"count": 32}), "pt_regs": (34, {"regs": 36}),
+}
 R09_FREEZE = ROOT / ".tmp/p3-p4-owner-20261117/r09/SOURCE-FREEZE.json"
 R09_FREEZE_SHA256 = "6866113e8135cd566d3d95a7a803841c17cdf61267763b75a2f5eef24c5fcf45"
 R09_CHANGESET = R09_FREEZE.with_name("SOURCE-CHANGESET.json")
@@ -118,9 +134,9 @@ P2_ROUTE_DELTA = ROOT / "docs/parallel/2026-11-17/evidence/mainline-integration/
 P2_ROUTE_DELTA_SHA256 = "887e2deb4661286aad759620f496300e4d13c7b922bc159f03dd4825440a72a5"
 SOURCE_MIGRATION = ROOT / ".tmp/mainline-source-integration/current-intake-preparation-20261118/naming-migration/FINAL-SOURCE-MAP.json"
 SOURCE_MIGRATION_SHA256 = "d766da5fc7c5e6ad3687735fcaf7604fadfc51562c7dc0d9de6b6afc44add496"
-BUILD_TOOLS = [Path(__file__), ROOT / "scripts/policy_object_debug.py", ROOT / "scripts/apply-ultra-kprobe-text-owner.py", ROOT / "scripts/policy_btf_abi.py",
+BUILD_TOOLS = [Path(__file__), ROOT / "scripts/claim_current_sources.py", ROOT / "scripts/policy_claim_routes.py", ROOT / "scripts/policy_object_debug.py", ROOT / "scripts/apply-ultra-kprobe-text-owner.py", ROOT / "scripts/policy_btf_abi.py",
                ROOT / "scripts/policy-kernel-clang.py", ROOT / "scripts/policy_reference_abi.py",
-               ROOT / "scripts/policy_payload_publish.py",
+               ROOT / "scripts/policy_payload_publish.py", ROOT / "scripts/policy_path_mount.py",
                ROOT / "native-inputs/policy/android17-6.18/source/seccomp.c",
                ROOT / "native-inputs/policy/android17-6.18/source/source-receipt.json",
                ROOT / "scripts/policy_reference_image.py", ROOT / "scripts/policy_payload_image_target.py",
@@ -431,7 +447,8 @@ def identity(path):
 object_names = ("manager_owner_watch", "manager_management", "manager_management_facts", "manager_callback_types", "manager_resident_host", "manager_uid_gateway", "manager_uid_snapshot", "manager_uid_facts")
 if json.loads((target / "build-inputs.json").read_text())["suSourceSelection"] is not None:
     su_selection = json.loads((target / "build-inputs.json").read_text())["suSourceSelection"]
-    if su_selection["schema"] == "maplesu-p2-su-component-source-selection/1":
+    if su_selection["schema"] in ("maplesu-p2-su-component-source-selection/1",
+                                  "maplesu-claim-current-source-selection/1"):
         object_names += ("su_install_registry", "su_profile_apply", "su_profile_namespace", "su_profile_execution", "su_profile_resolve", "manager_su_component_facts", "manager_su_profile_facts", "manager_su_namespace_facts", "manager_su_component_callback_types")
     else:
         object_names += ("su_install_registry", "manager_su_facts", "manager_su_callback_types")
@@ -590,6 +607,8 @@ def r10_source_evolution(r09_rows, route_selected):
 
 
 def upstream_source_freeze():
+    if CURRENT_SOURCE_SELECTION is not None:
+        return current_sources.public_selection(sys.modules[__name__])
     for path, expected in ((SOURCE_FREEZE, SOURCE_FREEZE_SHA256),
                            (PARENT_FREEZE, PARENT_FREEZE_SHA256), (BASE_FREEZE, BASE_FREEZE_SHA256),
                            (PUBLICATION_CONTACT, PUBLICATION_CONTACT_SHA256),
@@ -1097,8 +1116,18 @@ def verify_runtime_claim(full_path, runtime_path):
     return receipt
 
 
-def write_runtime_manifest(assets, out, inputs, support, results):
-    """Package every original ABI fact using bounded selected-family gzip chunks."""
+def claim_release_version():
+    source = ROOT / "manager/build.gradle.kts"
+    version = source.read_text(encoding="utf-8-sig")
+    names = re.findall(r'^\s*versionName\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$', version, re.M)
+    codes = re.findall(r'^\s*versionCode\s*=\s*([0-9]+)\s*$', version, re.M)
+    if len(names) != 1 or len(codes) != 1 or int(codes[0]) <= 0:
+        raise ValueError("Claim publication requires one exact Manager release version")
+    return dict(appVersion=names[0], versionCode=int(codes[0]))
+
+
+def write_runtime_manifest(assets, out, inputs, support, results, module_routes=None):
+    """Package every original ABI fact using bounded selected-family XZ chunks."""
     payloads = {}
     for row in results:
         kernel, payload = row["kernel"], row["payload"]
@@ -1106,14 +1135,14 @@ def write_runtime_manifest(assets, out, inputs, support, results):
             payload = dict(payload, support={"bootstrap": dict(row["retirementSupport"]["bootstrap"],
                 path=kernel + "/bootstrap.bin")})
         decoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        compressed = gzip.compress(decoded, compresslevel=9, mtime=0)
+        compressed = lzma.compress(decoded, format=lzma.FORMAT_XZ, preset=6)
         if not 0 < len(decoded) <= 32 * 1048576 or not 0 < len(compressed) <= 4 * 1048576:
             raise ValueError("Runtime payload metadata exceeds its bounded encoding: " + kernel)
         # This complete JSON is build evidence; it is byte-identical to inflation.
         (out / kernel / "runtime-payload-metadata.full.json").write_bytes(decoded)
         chunks = []
         for index, start in enumerate(range(0, len(compressed), 524288)):
-            path = f"{kernel}/metadata-{index:03d}.json.gz.part"
+            path = f"{kernel}/metadata-{index:03d}.json.xz.part"
             if not path.startswith(kernel + "/") or "\\" in path or \
                     Path(path).is_absolute() or any(part in ("", ".", "..") for part in path.split("/")):
                 raise ValueError("Runtime metadata chunk path is invalid")
@@ -1123,9 +1152,9 @@ def write_runtime_manifest(assets, out, inputs, support, results):
         if not 0 < len(chunks) <= 8 or len({row["path"] for row in chunks}) != len(chunks):
             raise ValueError("Runtime metadata chunk count is invalid")
         payloads[kernel] = dict(bytes=payload["bytes"], sha256=payload["sha256"],
-            metadataEncoding="gzip-chunks-v1", decodedBytes=len(decoded),
-            decodedSha256=hashlib.sha256(decoded).hexdigest(), gzipBytes=len(compressed),
-            gzipSha256=hashlib.sha256(compressed).hexdigest(), chunks=chunks)
+            metadataEncoding="xz-chunks-v1", decodedBytes=len(decoded),
+            decodedSha256=hashlib.sha256(decoded).hexdigest(), xzBytes=len(compressed),
+            xzSha256=hashlib.sha256(compressed).hexdigest(), chunks=chunks)
     variants = {row["kernel"]: dict(row["retirementSupport"]["bootstrap"],
         path=row["kernel"] + "/bootstrap.bin") for row in results if "retirementSupport" in row}
     if variants:
@@ -1133,7 +1162,11 @@ def write_runtime_manifest(assets, out, inputs, support, results):
             raise ValueError("Retirement support variant family closure differs")
         for family, bootstrap in variants.items():
             payloads[family]["support"] = {"bootstrap": bootstrap}
-    manifest = dict(schemaVersion=2, inputs=inputs, support=support, payloads=payloads)
+    manifest = dict(schemaVersion=2, **claim_release_version(), inputs=inputs, support=support, payloads=payloads)
+    if module_routes is not None:
+        if set(payloads) != RAW_FAMILIES:
+            raise ValueError("Module-route publication requires all four actual raw families")
+        manifest["moduleRoutes"] = module_routes
     data = (json.dumps(manifest, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     if not 0 < len(data) <= 1048576:
         raise ValueError("Runtime manifest is outside the unchanged product asset size bound")
@@ -1201,6 +1234,8 @@ def inspect(path):
         if RUNTIME_LAYOUT_SELECTION is not None:
             record["runtimeLayout"] = runtime_layout_record(path, elf, defined)
             record["sessionAbi"] = session_abi_record(path, elf)
+            record["bootEventsAbi"] = boot_events_abi_record(path, elf)
+            record["ksuCompatAbi"] = ksu_compat_abi_record(path, elf)
             if runtime_profiles_enabled():
                 record["runtimeProfiles"] = runtime_profiles_record(path, elf, defined)
         return record
@@ -1309,7 +1344,7 @@ def kernel_environment(kernel, out):
     mounts = ["--mount", f"type=bind,source={ROOT},target=/source,readonly",
               "--mount", f"type=bind,source={out},target=/output"]
     if kernel == "android17-6.18":
-        baseline = ROOT / "native-inputs/kernel-build/android17-6.18"
+        baseline = ROOT / ".deps" / "maplesu-kernel-618"
         source = KERNEL_618_SOURCE or baseline / "source"
         prepared = KERNEL_618_OBJTREE or ROOT / ("work/ultra-native-manager-claim-20261113/"
                                                 "prototype/android17-6.18/kdir")
@@ -3661,7 +3696,7 @@ def su_component_probe(name):
         for index, function in enumerate(SU_NAMESPACE_FUNCTIONS):
             result += "typeof(&" + function + ") msu_su_namespace_decl_" + str(index) + " __used;\n__ADDRESSABLE(" + function + ");\n"
         for index, variable in enumerate(SU_NAMESPACE_DATA):
-            result += "typeof(" + variable + ") *msu_su_namespace_data_" + str(index) + " __used;\n"
+            result += "typeof(" + variable + ") *msu_su_namespace_data_" + str(index) + " __used = &" + variable + ";\n"
         for prefix, (kind, _, _) in SU_NAMESPACE_TYPES.items():
             result += "static struct " + kind + " *msu_su_namespace_type_" + prefix + " __used;\n"
         return result + "#endif\n"
@@ -3764,6 +3799,23 @@ def su_namespace_words(path):
             "sectionFlags": section["sh_flags"], "objectIdentity": identity(path)}
 
 
+def su_namespace_object_declaration(declarations, variable):
+    """Expand the actual data probe pointee; named pointer ABI intentionally omits its body."""
+    indexes = declarations.variables.get(variable, ())
+    if len(indexes) != 1:
+        raise ValueError("SU namespace data declaration missing/ambiguous: " + variable)
+    pointer = declarations.resolve(declarations.types[indexes[0]][3])
+    if declarations.types[pointer][1] != 2 or declarations.type_size(pointer) != 8:
+        raise ValueError("SU namespace data declaration is not one native pointer: " + variable)
+    pointee = declarations.resolve(declarations.types[pointer][3])
+    if not pointee or declarations.types[pointee][1] not in (4, 5):
+        raise ValueError("SU namespace data declaration has no complete aggregate: " + variable)
+    signature = declarations.signature(pointee)
+    if declarations.type_size(pointee) <= 0 or ":" not in signature:
+        raise ValueError("SU namespace data declaration aggregate is incomplete: " + variable)
+    return "*" + signature
+
+
 def collect_su_namespace_abi(target, reference, policy, objects, record):
     native = record["nativeNamespace"]
     try:
@@ -3795,6 +3847,7 @@ def collect_su_namespace_abi(target, reference, policy, objects, record):
                 raise ValueError("SU namespace compiled/reference BTF mismatch: " + key)
         if native["compiledLayouts"]["ptRegs"]["members"]["regs"]["bytes"] // 31 != layouts[11]:
             raise ValueError("SU namespace actual ARM64 register argument width mismatch")
+        data_signatures = {name: reference.variable(name) for name in SU_NAMESPACE_DATA}
         evidence_path = target / "reference-function-markers.json"
         evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
         source = json.loads((target / "reference-source.json").read_text(encoding="utf-8"))
@@ -3818,8 +3871,8 @@ def collect_su_namespace_abi(target, reference, policy, objects, record):
                     item["cfi"] = {"mode": "kcfi", "typeidSymbol": "__kcfi_typeid_" + name, "declarationTypeid": matches[0]["st_value"] & 0xffffffff, "referencePrefixWord": marker["prefixWord"], "referencePrefixVerified": True}
                 item["verified"] = True
         for index, name in enumerate(SU_NAMESPACE_DATA):
-            declared = declarations.variable("msu_su_namespace_data_" + str(index))
-            signature = reference.variable(name)
+            declared = su_namespace_object_declaration(declarations, "msu_su_namespace_data_" + str(index))
+            signature = data_signatures[name]
             marker = evidence.get("suDataMarkers", {}).get(name, {})
             item = native["dataAbi"][name] = {"signature": signature, "declarationSignature": declared, "marker": marker, "verified": False}
             if declared != "*" + signature or not marker.get("available") or marker.get("name") != name:
@@ -3831,6 +3884,12 @@ def collect_su_namespace_abi(target, reference, policy, objects, record):
         native["metadataComplete"] = True
     except (OSError, ValueError, KeyError, IndexError) as error:
         native["missing"].append(type(error).__name__ + ": " + str(error))
+
+
+def su_component_required_entrypoints():
+    local_only = current_sources.LOCAL_ONLY_SU_ENTRYPOINTS if CURRENT_SOURCE_SELECTION is not None else {}
+    return {obj: [name for name in names if name not in local_only]
+            for obj, names in SU_COMPONENT_FUNCTIONS.items()}
 
 
 def collect_su_component_abi(target, payload, reference):
@@ -3939,7 +3998,11 @@ def collect_su_component_abi(target, payload, reference):
                     if at < 4 or int.from_bytes(section.data()[at - 4:at], "little") != item["typeid"]:
                         raise ValueError("SU component final entry KCFI prefix mismatch: " + name)
                     entry.update(prefixOffset=symbol["st_value"] - 4, prefixWord=item["typeid"], typeid=item["typeid"], prefixVerified=True)
-        record["entrypointsComplete"] = all(item["available"] for item in record["entrypoints"].values())
+        record["requiredEntrypoints"] = su_component_required_entrypoints()
+        if CURRENT_SOURCE_SELECTION is not None:
+            record["localOnlyEntrypoints"] = dict(current_sources.LOCAL_ONLY_SU_ENTRYPOINTS)
+        record["entrypointsComplete"] = all(record["entrypoints"][name]["available"]
+            for names in record["requiredEntrypoints"].values() for name in names)
         record["kernelMetadataComplete"] = record["nativeNamespace"]["metadataComplete"]
         if not record["entrypointsComplete"]:
             record["missing"].append("Actual native factory/consumer roots are incomplete")
@@ -4127,6 +4190,77 @@ def collect_reference_abi(kernel, out):
 
 
 
+def support_source_probe():
+    return '''#include "source/runtime/ultra/identity/kernel/manager_claim_bootstrap.h"
+_Static_assert(sizeof(void *) == 8 && sizeof(msu_loader_u32) == 4, "support target ABI");
+#if defined(MSU_LOADER_SOURCE_VERSION) != defined(MSU_CLAIM_SOURCE_ANCHOR_VERSION)
+#error "Partial source support ABI"
+#endif
+#if defined(MSU_LOADER_SOURCE_VERSION)
+typedef int (*msu_source_materializer_fn)(const struct msu_loader_binding *,
+    const void *, const void *, msu_loader_u32, void *, msu_loader_u32);
+typedef int (*msu_source_boot_fn)(const struct msu_manager_claim_anchor *,
+    const void *, msu_loader_u32);
+_Static_assert(__builtin_types_compatible_p(__typeof__(&msu_manager_claim_materialize_source),
+    msu_source_materializer_fn), "source materializer function ABI");
+_Static_assert(__builtin_types_compatible_p(__typeof__(&msu_manager_resident_boot_deployment_source),
+    msu_source_boot_fn), "source boot function ABI");
+const msu_loader_u32 msu_support_source_facts[] = {
+    1, MSU_LOADER_SOURCE_VERSION, sizeof(struct msu_loader_source_header),
+    __builtin_offsetof(struct msu_loader_source_header, source_bytes),
+    sizeof(struct msu_loader_chunk), MSU_CLAIM_SOURCE_ANCHOR_VERSION,
+    sizeof(struct msu_manager_claim_anchor), sizeof(struct msu_resident_deployment_binding),
+    sizeof(struct msu_resident_config_v3), sizeof(struct msu_deployment_namespace_record)
+};
+#else
+const msu_loader_u32 msu_support_source_facts[] = { 0 };
+#endif
+'''
+
+
+def support_function_offset(elf, binary, name, required=True):
+    if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] != "EM_AARCH64" or \
+            elf["e_type"] != "ET_EXEC":
+        raise ValueError("Support entry requires an actual AArch64 executable ELF: " + name)
+    table, text = elf.get_section_by_name(".symtab"), elf.get_section_by_name(".text")
+    symbols = table.get_symbol_by_name(name) if table else None
+    if not symbols and not required:
+        return None
+    if not symbols or len(symbols) != 1:
+        raise ValueError("Missing/ambiguous support entry in actual ELF: " + name)
+    symbol = symbols[0]
+    if text is None or text["sh_type"] != "SHT_PROGBITS" or text["sh_flags"] & 6 != 6 or \
+            text.data() != binary or len(binary) % 4 or \
+            symbol["st_info"]["type"] != "STT_FUNC" or symbol["st_info"]["bind"] != "STB_GLOBAL" or \
+            symbol["st_shndx"] != elf.get_section_index(".text"):
+        raise ValueError("Non-global/non-function support entry outside paired executable bytes: " + name)
+    offset, size = symbol["st_value"] - text["sh_addr"], symbol["st_size"]
+    if offset < 0 or offset % 4 or size <= 0 or size % 4 or offset + size > len(binary):
+        raise ValueError("Support entry bounds/alignment disagree with paired bytes: " + name)
+    return offset
+
+
+def support_source_metadata(elf, binary, facts, component):
+    symbol = {"materializer": "msu_manager_claim_materialize_source",
+              "bootstrap": "msu_manager_resident_boot_deployment_source"}[component]
+    offset = support_function_offset(elf, binary, symbol, required=False)
+    if facts == [0] and offset is None:
+        return {}
+    if facts != [1, 4, 56, 52, 8, 5, 96, 56, 88, 24] or offset is None:
+        raise ValueError("Partial/unsupported compiled source support ABI: " + component)
+    legacy = [0]
+    if component == "bootstrap":
+        legacy += [support_function_offset(elf, binary, name) for name in
+            ("msu_manager_resident_boot", "msu_manager_resident_boot_deployment")]
+    if offset in legacy:
+        raise ValueError("Source support entry aliases a different function ABI: " + component)
+    if component == "materializer":
+        return dict(zip(("sourceEntryOffset", "sourceProtocolVersion", "sourceHeaderBytes",
+                         "sourceBytesOffset", "sourceChunkBytes"), [offset, *facts[1:5]]))
+    return dict(zip(("deploymentSourceBootEntryOffset", "sourceAnchorVersion", "sourceAnchorBytes",
+                     "sourceBindingBytes", "sourceConfigBytes", "sourceRecordBytes"), [offset, *facts[5:]]))
+
+
 def build_support(out, retirement_policy=None, bootstrap_only=False):
     target = out / "support"
     target.mkdir(parents=True, exist_ok=True)
@@ -4149,11 +4283,18 @@ def build_support(out, retirement_policy=None, bootstrap_only=False):
             raise ValueError("Actual selected support copy differs: " + str(source))
         staged_inputs.append({"logicalPath": "runtime/ultra/" + relative,
             "selectedSource": before, "compiledCopy": copied})
+    probe_source, probe_object = target / "source-abi.c", target / "source-abi.o"
+    probe_source.write_text(support_source_probe(), encoding="utf-8", newline="\n")
     source_receipt = target / "source-inputs.json"
-    source_receipt.write_text(json.dumps({"schema": "maplesu-support-selected-source-inputs/1",
+    source_inputs = {"schema": "maplesu-support-selected-source-inputs/1",
         "hostDeployment": host_deployment_public_selection() if HOST_DEPLOYMENT_SELECTION is not None else None,
-        "files": staged_inputs}, indent=2) + "\n", encoding="utf-8", newline="\n")
-    commands = ["set -eu"]
+        "files": staged_inputs, "abiProbe": {"source": identity(probe_source)}}
+    source_receipt.write_text(json.dumps(source_inputs, indent=2) + "\n", encoding="utf-8", newline="\n")
+    commands = ["set -eu", "clang --target=aarch64-none-elf -Os -ffreestanding -fno-builtin "
+        "-fno-stack-protector -fPIC -mcmodel=tiny -ffixed-x18 -mgeneral-regs-only "
+        "-mbranch-protection=standard -mno-outline-atomics -ffunction-sections -fdata-sections "
+        "-fno-asynchronous-unwind-tables -Wall -Wextra -Werror "
+        "-c /output/support/source-abi.c -o /output/support/source-abi.o"]
     support = (("bootstrap", "msu_manager_claim_bootstrap", "manager_claim_bootstrap.c"),
                ("materializer", "msu_manager_claim_materialize", "manager_claim_loader.c"),
                ("permissions", "msu_manager_claim_permissions", "manager_claim_permissions.c"))
@@ -4192,6 +4333,18 @@ def build_support(out, retirement_policy=None, bootstrap_only=False):
     (target / "build.log").write_text(result.stdout + result.stderr, encoding="utf-8")
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
+    with probe_object.open("rb") as stream:
+        probe_elf = ELFFile(stream)
+        if probe_elf.elfclass != 64 or not probe_elf.little_endian or \
+                probe_elf["e_machine"] != "EM_AARCH64" or probe_elf["e_type"] != "ET_REL":
+            raise ValueError("Source support ABI facts require the same AArch64 target")
+    source_facts = object_words(probe_object, "msu_support_source_facts")
+    if source_facts not in ([0], [1, 4, 56, 52, 8, 5, 96, 56, 88, 24]):
+        raise ValueError("Compiled source support layouts disagree with the selected ABI")
+    if identity(probe_source) != source_inputs["abiProbe"]["source"]:
+        raise ValueError("Source support ABI probe changed during compilation")
+    source_inputs["abiProbe"]["object"] = identity(probe_object)
+    source_receipt.write_text(json.dumps(source_inputs, indent=2) + "\n", encoding="utf-8", newline="\n")
     report = {}
     for name, _, _ in support:
         with (target / f"{name}.elf").open("rb") as stream:
@@ -4213,6 +4366,12 @@ def build_support(out, retirement_policy=None, bootstrap_only=False):
             report[name] = {"bytes": binary.stat().st_size, "sha256": sha(binary),
                             "entryOffset": 0, "imports": [], "relocations": 0,
                             "sourceInputsIdentity": identity(source_receipt)}
+            if name == "materializer":
+                versions = re.findall(r"^#define MSU_LOADER_VERSION (\d+)U$",
+                    (source_root / "identity/kernel/manager_claim_loader.h").read_text(), re.M)
+                if versions != ["3"]:
+                    raise ValueError("Selected materializer source is not protocol v3")
+                report[name]["protocolVersion"] = int(versions[0])
             if name == "bootstrap":
                 if HOST_RETIREMENT_SELECTION is not None:
                     callback, = elf.get_section_by_name(".symtab").get_symbol_by_name("msu_manager_resident_retire_work")
@@ -4247,6 +4406,8 @@ def build_support(out, retirement_policy=None, bootstrap_only=False):
                         raise ValueError("Actual deployment support facts disagree with the selected ABI")
                     report[name].update(deploymentBootEntryOffset=offset, deploymentAnchorVersion=facts[0],
                         deploymentBindingBytes=facts[1], deploymentConfigBytes=facts[2], deploymentRecordBytes=facts[3])
+            if name in ("materializer", "bootstrap"):
+                report[name].update(support_source_metadata(elf, binary.read_bytes(), source_facts, name))
     return report
 
 
@@ -4410,8 +4571,10 @@ def build(kernel, out):
             makefile.write("msu_manager_claim-y += manager_dynamic_layout.o\n"
                            "CFLAGS_manager_dynamic_layout.o += -g\n"
                            "CFLAGS_manager_resident_host.o += -DMSU_RAW_RESIDENT_LOOKUP=1\n"
+                            "CFLAGS_boot_events.o += -DMSU_BOOT_EVENTS_RAW_RESIDENT=1\n"
                            "CFLAGS_su_nonroot_transition_work.o += -DMSU_SU_NONROOT_WORK_RAW_RESIDENT=1\n"
                            "CFLAGS_su_exec_session.o += -DMSU_SU_EXEC_SESSION_RAW_RESIDENT=1\n"
+                           "CFLAGS_manager_ksu_compat.o += -DMSU_KSU_COMPAT_RAW_RESIDENT=1\n"
                            f"CFLAGS_su_exec_session.o += -I/output/{kernel}/project/runtime/maplesu-sdk/sdk/src/module/su_redirect_tu/kernel\n")
             makefile.write("msu_manager_claim-y += " + " ".join(name + ".o" for name in RUNTIME_ADDITIONAL_OBJECTS) + "\n")
             for name in RUNTIME_ADDITIONAL_OBJECTS:
@@ -4583,6 +4746,23 @@ if len(ucounts) > 1 or len(helper) > 1 or bool(re.search(r"\bucounts\b", cred_bo
     raise RuntimeError("unsupported actual cred ucounts field/helper contract")
 macros["MSU_MANAGEMENT_CRED_UCOUNTS"] = int(bool(ucounts))
 kernel_root = Path(sys.argv[1]).parents[2]
+path_mount_tools = runpy.run_path("/source/scripts/policy_path_mount.py")
+path_mount_header = kernel_root / "fs/internal.h"
+if path_mount_header.is_file():
+    path_mount_source, path_mount_method = path_mount_header, "actual-kernel-private-header"
+    path_mount_bytes = path_mount_source.read_bytes()
+    path_mount_const = path_mount_tools["path_mount_path_const"](path_mount_bytes)
+else:
+    # Sparse source trees must use the explicit, source-bound actual BTF input.
+    # Missing type evidence is an error; there is no mutable/version fallback.
+    path_mount_source, path_mount_method = Path(sys.argv[6]), "actual-reference-BTF-const-chain"
+    path_mount_bytes = path_mount_source.read_bytes()
+    sys.path.insert(0, "/source/scripts")
+    path_mount_const = path_mount_tools["path_mount_path_const_btf"](path_mount_bytes)
+macros["MSU_PATH_MOUNT_PATH_CONST"] = path_mount_const
+path_mount_api = {"method": path_mount_method, "pathConst": path_mount_const,
+    "source": {"path": str(path_mount_source), "bytes": len(path_mount_bytes),
+        "sha256": hashlib.sha256(path_mount_bytes).hexdigest()}}
 native_header = kernel_root / "include/linux/kprobe_text_owner.h"
 native_text = {"complete": False, "reason": "Selected kernel has no native text-owner producer"}
 if native_header.exists():
@@ -4652,7 +4832,8 @@ if seccomp_enabled:
 macros["MSU_TASK_SECCOMP_RELEASE_LOCKS_TASK"] = int(seccomp_api["locksTask"])
 
 destination = Path(sys.argv[2])
-destination.write_text("".join("#define %s %d\n" % row for row in macros.items()), newline="\n")
+destination.write_text("".join("#define %s %d\n" % row for row in macros.items()) +
+    path_mount_tools["path_mount_qualifier_define"](path_mount_const), newline="\n")
 config = Path(sys.argv[3]).read_bytes()
 cfi_names = ("CONFIG_CFI_CLANG", "CONFIG_CFI", "CONFIG_CFI_PERMISSIVE",
              "CONFIG_CFI_ICALL_NORMALIZE_INTEGERS", "CONFIG_LTO_CLANG", "CONFIG_LTO_NONE")
@@ -4677,6 +4858,7 @@ for line in config.decode("utf-8").splitlines():
         management_config[line[2:-11]] = "n"
 destination.with_suffix(".json").write_text(json.dumps({
     "source": sys.argv[1], "sourceSha256": hashlib.sha256(header).hexdigest(),
+    "pathMountApi": path_mount_api,
     "macros": macros, "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
     "kernelConfigPath": sys.argv[3], "kernelConfigSha256": hashlib.sha256(config).hexdigest(),
     "cfiConfig": cfi_config,
@@ -4719,8 +4901,9 @@ destination.with_suffix(".json").write_text(json.dumps({
             f"pahole -J /output/{kernel}/manager_su_callback_types.o\n"
     compiler_environment = ("export LD_LIBRARY_PATH=/kernel-toolchain/lib/x86_64-linux-gnu:/kernel-toolchain/lib/llvm-22/lib\n"
         if kernel == "android17-6.18" and KERNEL_618_TOOLCHAIN is not None else "")
+    path_mount_btf = "/source/native-inputs/policy/android17-6.18/vmlinux.btf" if kernel == "android17-6.18" else "/dev/null"
     script = f"""set -eu
-{compiler_environment}python3 /output/{kernel}/configure-layout.py {fs_header} /output/{kernel}/msu_resolver_build_config.h {kernel_config} /source/native-inputs/policy/android17-6.18/source/seccomp.c /source/native-inputs/policy/android17-6.18/source/source-receipt.json
+{compiler_environment}python3 /output/{kernel}/configure-layout.py {fs_header} /output/{kernel}/msu_resolver_build_config.h {kernel_config} /source/native-inputs/policy/android17-6.18/source/seccomp.c /source/native-inputs/policy/android17-6.18/source/source-receipt.json {path_mount_btf}
 {make} -j2 msu_manager_claim.o
 {make} -j2 manager_management_facts.o manager_uid_facts.o
 {core_build_steps}{su_build_steps}pahole -J /output/{kernel}/manager_management.o
@@ -5171,9 +5354,11 @@ def collect_host_runtime_abi(target, payload, reference):
             for row in HOST_RETIREMENT_SELECTION["files"]:
                 expected = next((item["after"] for item in RUNTIME_LAYOUT_SELECTION["files"]
                     if item["logicalPath"] == row["logicalPath"]), row["after"]) if RUNTIME_LAYOUT_SELECTION else row["after"]
-                if Path(row["logicalPath"]).name in ("manager_claim_bootstrap.c", "manager_resident_abi.h") and \
-                        actual_sources.get(row["logicalPath"]) != expected:
-                    raise ValueError("Retirement Image callback/native source pair differs")
+                if Path(row["logicalPath"]).name in ("manager_claim_bootstrap.c", "manager_resident_abi.h"):
+                    actual = actual_sources.get(row["logicalPath"])
+                    if actual is None or dict(actual, path=Path(actual["path"]).resolve()) != \
+                            dict(expected, path=Path(expected["path"]).resolve()):
+                        raise ValueError("Retirement Image callback/native source pair differs")
             with (support / "bootstrap.elf").open("rb") as stream:
                 image_elf = ELFFile(stream)
                 callback, = image_elf.get_section_by_name(".symtab").get_symbol_by_name("msu_manager_resident_retire_work")
@@ -5273,6 +5458,10 @@ def host_deployment_selection_inputs():
 
 
 def host_deployment_public_selection():
+    if CURRENT_SOURCE_SELECTION is not None:
+        return dict(current_sources.public_selection(sys.modules[__name__]),
+            runtimeChannel=HOST_DEPLOYMENT_SELECTION["runtimeChannel"],
+            runtimeObjects=list(HOST_RUNTIME_OBJECTS))
     item = HOST_DEPLOYMENT_SELECTION
     return {"schema": "maplesu-host-deployment-source-evolution/1",
         "identity": item["identity"], "ownerCandidate": item["ownerCandidate"],
@@ -5525,6 +5714,27 @@ def apply_su_component_metadata_abi():
         *SU_COMPONENT_FUNCTIONS["su_install_registry"], "msu_su_lease_saved_profile")
 
 
+def apply_su_component_runtime_layout_abi(replacements):
+    """Bind the two current-runtime layout additions to their selected sources."""
+    if SU_COMPONENT_METADATA_SELECTION is None:
+        return
+    for prefix, filename, kind, added in (
+        ("installEntry", "su_install_registry.c", "msu_su_install_entry", "source_invalidated"),
+        ("executionReceipt", "su_profile_execution.h", "msu_su_execution_receipt", "task_profile"),
+    ):
+        if filename not in replacements:
+            raise ValueError("Runtime SU layout source absent: " + filename)
+        members = _su_selected_struct_members(replacements[filename].read_text(encoding="utf-8"), kind)
+        previous = SU_COMPONENT_LAYOUTS[prefix][2]
+        if members.count(added) != 1 or tuple(member for member in members if member != added) != previous:
+            raise ValueError("Runtime SU layout is not its exact one-member successor: " + prefix)
+        SU_COMPONENT_LAYOUTS[prefix] = (kind, "manager_su_component_facts", members)
+        for member in members:
+            key = prefix + "".join(word.capitalize() for word in member.split("_"))
+            SU_COMPONENT_FACTS[key + "Offset"] = "offsetof(struct " + kind + ", " + member + ")"
+            SU_COMPONENT_FACTS[key + "Bytes"] = "sizeof(((struct " + kind + " *)0)->" + member + ")"
+
+
 # Call apply_su_component_metadata_abi() immediately after the metadata successor
 # selector and before build()/su_component_probe() emits any source.
 _original_su_component_pending_abi = su_component_pending_abi
@@ -5576,6 +5786,8 @@ def core_runtime_selection_inputs():
 
 
 def core_runtime_public_selection():
+    if CURRENT_SOURCE_SELECTION is not None:
+        return current_sources.public_selection(sys.modules[__name__])
     if CORE_RUNTIME_SELECTION is None:
         return None
     item = CORE_RUNTIME_SELECTION
@@ -5812,7 +6024,7 @@ TASK_PROFILE_CALLERS = {
     "msu_task_profile_apply_current": ("su_profile_execution",),
 }
 TASK_PROFILE_PROBE = "manager_task_profile_types"
-TASK_PROFILE_MISSING = ("slot63", "rcu", "bitops", "cfi", "syscallTracepoint", "cloneExec")
+TASK_PROFILE_MISSING = ("slot63", "rcu", "bitops", "cfi", "syscallTracepoint")
 TASK_PROFILE_SELECTION = None
 TASK_PROFILE_TRACE_APIS = ("msu_task_profile_trace_bind", "msu_task_profile_trace_open",
     "msu_task_profile_trace_close", "msu_task_profile_trace_ready")
@@ -6259,7 +6471,7 @@ def collect_task_profile_implementation(target, payload, record, policy):
         targetQualified=False, deviceQualified=False, qualificationStage="per-input-image-binding",
         sourceSelectionIdentity=record["sourceSelectionIdentity"],
         sourceSuccessor=TASK_PROFILE_SELECTION,
-        targetProofSchema="maplesu-task-profile-target-proof/2",
+        targetProofSchema="maplesu-task-profile-target-proof/3",
         slot63Contract="fixed-kernelsu-bit63-layout-compatibility",
         sourceSuccessorIdentity=TASK_PROFILE_SELECTION["identity"] if TASK_PROFILE_SELECTION else None,
         objects={}, functions={}, sourceContracts={}, relocations={})
@@ -6326,9 +6538,9 @@ def collect_task_profile_implementation(target, payload, record, policy):
         "msu_task_profile_trace_bind": ('lookup("__tracepoint_sys_enter")', "msu_task_profile_trace_bind_error", "mutex_lock", "mutex_unlock"),
         "msu_task_profile_trace_open": ("msu_task_profile_target_ready()", "tracepoint_probe_register_prio", "msu_task_profile_sys_enter", "INT_MIN", "smp_store_release"),
         "msu_task_profile_trace_close": ("smp_store_release", "tracepoint_probe_unregister", "tracepoint_synchronize_unregister", "msu_task_profile_trace_registered", "msu_task_profile_marker_close()"),
-        "msu_task_profile_marker_open": ("IS_ENABLED(CONFIG_KRETPROBES)", "IS_ENABLED(CONFIG_PREEMPT_RT)", "msu_task_profile_marker_ready()", "register_kretprobe", "msu_task_profile_marker_entry", "msu_task_profile_marker_return"),
+        "msu_task_profile_marker_open": ('IS_ENABLED(CONFIG_KRETPROBES)', 'msu_task_profile_marker_ready()', 'register_kretprobe', 'msu_task_profile_marker_entry', 'msu_task_profile_marker_return', 'raw_spin_lock_irqsave', 'WRITE_ONCE(msu_task_profile_marker.opened, true)', 'msu_task_profile_marker_close()'),
         "msu_task_profile_marker_close": ("unregister_kretprobe", "msu_task_profile_marker_lock", "kfree"),
-        "msu_task_profile_marker_update": ("read_lock", "read_unlock", "rcu_read_lock()", "rcu_read_unlock()", "msu_task_profile_marker_mode()", "msu_su_runtime_trace_mark_task(thread)", "msu_task_profile_work(thread)"),
+        "msu_task_profile_marker_update": ('raw_spin_lock_irqsave', 'raw_spin_unlock_irqrestore', 'rcu_read_lock()', 'rcu_read_unlock()', 'rcu_dereference_raw(process_head->next)', 'rcu_dereference_raw(process->next)', 'signal_struct, thread_head', 'rcu_dereference_raw(thread_head->next)', 'rcu_dereference_raw(thread_node->next)', 'MSU_DYN_CONTAINER(thread_node, task_struct, thread_node)', 'msu_task_profile_marker_mode()', 'msu_su_runtime_trace_mark_task(thread)', 'msu_task_profile_work(thread)'),
         "msu_task_profile_marker_return": ("msu_task_profile_marker_update()",),
         "msu_task_profile_marker_entry": ("regs_get_kernel_argument", "msu_task_profile_tracepoint", "msu_task_profile_marker.exit_tracepoint"),
         "msu_task_profile_sys_enter": ("msu_task_profile_trace_ready()", "test_bit(MSU_TASK_PROFILE_DISABLE_ROOT_BIT", "__NR_execve", "__NR_execveat", "copy_from_user_nofault", "WRITE_ONCE(regs->syscallno, -1)"),
@@ -6367,7 +6579,7 @@ def collect_task_profile_implementation(target, payload, record, policy):
     binding["targetProofSchema"] = result["targetProofSchema"]
     binding["slot63Contract"] = result["slot63Contract"]
     binding["proofBits"] = {name: 1 << index for index, name in enumerate(TASK_PROFILE_MISSING)}
-    binding["requiredProofMask"] = 0x3f
+    binding["requiredProofMask"] = 0x1f
     binding["initiallyUnbound"] = True
     marker = result["markerTargetBinding"] = task_profile_implementation_data(target,
         "msu_task_profile_marker_target", ".msu.task_profile.marker-target", 112, writable=True)
@@ -6689,25 +6901,25 @@ RUNTIME_SU_CURRENT_INPUTS = {name: ROOT / SU_COMPONENT_ROOT / name for name in
     ("su_install_registry.c", "su_install_registry.h", "su_profile_apply.c", "su_profile_apply.h",
      "su_profile_execution.c", "su_profile_execution.h", "su_profile_namespace.c", "su_profile_namespace.h")}
 RUNTIME_SU_CURRENT_SHA256 = {
-    "su_install_registry.c": "571cfa501b0065d04f18b2f603f77af6f032a87b08161725f5fbc6eeeeeab3ab",
-    "su_install_registry.h": "0e6d0b4876f5c34a09d9f517d8d0cd95f7c2eca6ec4e764863674cda70919392",
+    "su_install_registry.c": "6d84c1b94869c1381c0d35d75732a835ee2a5c5e138b34e4243caadeec44d280",
+    "su_install_registry.h": "cd3157c98f0aad35a625259d219281be38ca8f4962e35aa3aed3d35618d9f14b",
     "su_profile_apply.c": "8f21982f62a402339227c95a5d9d91d3e69dc36638297a28f91ed227d907bc46",
     "su_profile_apply.h": "cc21e93424dc29c97df3dd79e91b64ba100a38414a5345c029e7cfd44add92fc",
     "su_profile_execution.c": "2452c98074edad9d00e6328c7c61233dbb1f4f6fcdb3a545baf5abce36234426",
     "su_profile_execution.h": "de1b2da01000bac3435abd9dfee9151d30057d3f98cbb35df9623a2ce927ed3a",
     "su_profile_namespace.h": "a6aad26cd4fa0f92f98ca7dfc22b25d7ed58edc854eff6606d283a5a1f9d3a8f",
-    "su_profile_namespace.c": "c03abe93caf54d3e13d1eddde3e3e62424234b53402b4f1029ba420b2990d3b1",
+    "su_profile_namespace.c": "b71314beed73a90141123f6f36a4f080eaf42c475a7fee82495169cce83a331b",
 }
 RUNTIME_ADDITIONAL_OBJECTS = ("manager_early_fixed", "manager_early_oem", "manager_early_root",
     "manager_early_selinux", "manager_early_runtime_factory", "manager_early_root_backend",
     "manager_early_selinux_backend", "su_nonroot_transition", "su_nonroot_transition_work",
-    "su_nonroot_mount_source", "native_lookup", "su_exec_session")
+    "su_nonroot_mount_source", "native_lookup", "su_exec_session", "boot_events", "manager_ksu_compat")
 RUNTIME_ADDITIONAL_INPUTS = {name: SOURCE / name for name in
     ("manager_dynamic_layout.c", "manager_dynamic_layout.h", *(unit + suffix
-     for unit in RUNTIME_ADDITIONAL_OBJECTS if unit not in ("native_lookup", "su_exec_session")
+     for unit in RUNTIME_ADDITIONAL_OBJECTS if unit not in ("native_lookup", "su_exec_session", "boot_events")
      for suffix in (".c", ".h")))}
 RUNTIME_ADDITIONAL_INPUTS.update({name: ROOT / "runtime/ultra/boot/init-bridge" / name for name in
-    ("native_lookup.c", "native_lookup.h", "native_cfi.h")})
+    ("native_lookup.c", "native_lookup.h", "native_cfi.h", "boot_events.c", "boot_events.h", "preinit.h")})
 RUNTIME_ADDITIONAL_INPUTS.update({name: ROOT / "runtime/maplesu-sdk/sdk/src/module/su_redirect_tu/kernel" / name
     for name in ("su_exec_session.c", "su_exec_session.h")})
 RUNTIME_ADDITIONAL_INPUTS["su_session_receipt.h"] = ROOT / "runtime/maplesu-sdk/sdk/src/payload/su/su_session_receipt.h"
@@ -6832,7 +7044,9 @@ def select_runtime_layout_sources(path, expected_sha256):
             "msu_su_apply_held_stages": ("msu_su_profile_apply_held", "msu_task_state_release_current",
                 "msu_task_profile_apply_current", "msu_su_lease_validate", "msu_su_profile_namespace_apply_held"),
         }
-    EXPORTS = tuple(dict.fromkeys((*EXPORTS, "msu_runtime_layout", "msu_su_session_abi_words", *task_profile_exports())))
+        apply_su_component_runtime_layout_abi(replacements)
+    EXPORTS = tuple(dict.fromkeys((*EXPORTS, "msu_runtime_layout", "msu_su_session_abi_words",
+                                 "msu_boot_events_abi_words", "msu_ksu_compat_layout", *task_profile_exports())))
     if runtime_profiles_enabled():
         EXPORTS = tuple(dict.fromkeys((*EXPORTS, "msu_su_runtime_profiles")))
     return RUNTIME_LAYOUT_SELECTION
@@ -7102,6 +7316,192 @@ def session_abi_record(path, elf):
     return result
 
 
+def boot_events_abi_record(path, elf):
+    """Bind the raw producer's native layouts/callbacks to its actual object."""
+    target, obj = path.parent, path.parent / "boot_events.o"
+    provenance = object_provenance(target, "boot_events")
+    command = target / ".boot_events.o.cmd"
+    policy = session_cfi_policy(command)
+    btf = object_btf(obj)
+
+    def symbol(image, name, kind):
+        table = image.get_section_by_name(".symtab")
+        matches = table.get_symbol_by_name(name) if table else None
+        if not matches or len(matches) != 1 or matches[0]["st_info"]["type"] != kind or \
+                not isinstance(matches[0]["st_shndx"], int):
+            raise ValueError("Boot event native symbol missing/ambiguous: " + name)
+        item = matches[0]
+        section = image.get_section(item["st_shndx"])
+        at, size = item["st_value"] - section["sh_addr"], item["st_size"]
+        if at < 0 or size <= 0 or at + size > section["sh_size"]:
+            raise ValueError("Boot event native symbol bounds: " + name)
+        return item, section, at, size
+
+    name = "msu_boot_events_abi_words"
+    item, section, at, size = symbol(elf, name, "STT_OBJECT")
+    if section.name != ".msu.boot_events.abi" or section["sh_type"] != "SHT_PROGBITS" or \
+            section["sh_flags"] & 7 != 2 or at or size != 152 or section["sh_size"] != size or \
+            sum(entry.name == section.name for entry in elf.iter_sections()) != 1:
+        raise ValueError("Boot event ABI must have one immutable/NX 152-byte section")
+    raw = section.data()
+    words = [int.from_bytes(raw[pos:pos + 4], "little") for pos in range(0, size, 4)]
+    if words[:4] != [0x4d534245, 1, size, 1] or object_words(obj, name) != words:
+        raise ValueError("Boot event ABI schema/final/same-object bytes differ")
+    layouts = {}
+    for owner, (base, members) in BOOT_EVENTS_LAYOUTS.items():
+        layout = btf.named_structure_selected(owner, members)
+        alignment = words[base + 1]
+        if layout["bytes"] != words[base] or not alignment or alignment > 4096 or \
+                alignment & (alignment - 1) or words[base] % alignment:
+            raise ValueError("Boot event native object size/alignment: " + owner)
+        for member, index in members.items():
+            field = layout["members"][member]
+            if (field["offset"], field["bytes"]) != tuple(words[index:index + 2]) or not field["bytes"]:
+                raise ValueError("Boot event native member differs from same-TU BTF: " + owner + "." + member)
+        layouts[owner] = dict(layout, alignment=alignment)
+    callbacks = {}
+    with obj.open("rb") as stream:
+        native = ELFFile(stream)
+        _, native_section, _, native_size = symbol(native, name, "STT_OBJECT")
+        if native_section.name != section.name or native_section["sh_flags"] & 7 != 2 or native_size != size:
+            raise ValueError("Boot event ABI omitted its immutable same-TU provenance")
+        for member, callback in BOOT_EVENTS_CALLBACKS.items():
+            owner, field = member.split(".")
+            signature = btf.function(callback)
+            if btf.member_function(owner, field) != "*" + signature:
+                raise ValueError("Boot event callback differs from native member: " + callback)
+            source, source_section, source_at, _ = symbol(native, callback, "STT_FUNC")
+            final, final_section, final_at, _ = symbol(elf, callback, "STT_FUNC")
+            if not source_section["sh_flags"] & 4 or not final_section["sh_flags"] & 4 or \
+                    source["st_value"] % 4 or final["st_value"] % 4:
+                raise ValueError("Boot event callback is outside actual code: " + callback)
+            prefix, object_type = None, None
+            if policy["mode"] == "kcfi":
+                if source_at < 4 or final_at < 4:
+                    raise ValueError("Boot event callback lacks its KCFI entry prefix: " + callback)
+                object_type = int.from_bytes(source_section.data()[source_at - 4:source_at], "little")
+                prefix = int.from_bytes(final_section.data()[final_at - 4:final_at], "little")
+                if prefix != object_type:
+                    raise ValueError("Boot event object/final callback KCFI mismatch: " + callback)
+            callbacks[callback] = dict(symbol=callback, member=member, signature=signature,
+                offset=final["st_value"], kcfiPrefix=prefix, objectKcfiType=object_type,
+                objectKcfiTypeSource="actual-object-entry-prefix")
+    sources = {"runtime/ultra/boot/init-bridge/" + name: identity(selected_native_source(name))
+               for name in ("boot_events.c", "boot_events.h")}
+    for source in sources.values():
+        if not any(all(dependency[key] == source[key] for key in ("bytes", "sha256"))
+                   for dependency in provenance["dependencies"]):
+            raise ValueError("Boot event ABI omitted a selected source/header dependency")
+    configs = [entry for entry in provenance["dependencies"] if Path(entry["path"]).name == ".config"]
+    if len(configs) != 1:
+        raise ValueError("Boot event ABI configuration dependency is missing/ambiguous")
+    return dict(schemaVersion=1, symbol=name, offset=item["st_value"], bytes=size,
+        section=section.name, sectionFlags=section["sh_flags"], values=words,
+        compiledSha256=hashlib.sha256(raw).hexdigest(), layouts=layouts, callbacks=callbacks,
+        cfiPolicy=policy, claimSha256=sha(path), sourceSelectionIdentity=RUNTIME_LAYOUT_SELECTION["identity"],
+        sourceIdentities=sources, objectIdentity=identity(obj), commandIdentity=identity(command),
+        dependencyReceiptIdentity=identity(target / "build-dependencies/boot_events.json"),
+        dependencies=provenance["dependencies"], configIdentity=configs[0])
+
+
+def ksu_compat_abi_record(path, elf):
+    """Retain this descriptor's real native fops/task-work and callback ABI."""
+    target, obj = path.parent, path.parent / "manager_ksu_compat.o"
+    provenance = object_provenance(target, "manager_ksu_compat")
+    command = target / ".manager_ksu_compat.o.cmd"
+    policy = session_cfi_policy(command)
+    if not re.search(r"(?:^|\s)-DMSU_KSU_COMPAT_RAW_RESIDENT=1(?:\s|$)", command.read_text()):
+        raise ValueError("KSU compatibility descriptor lacks its real raw-resident owner selection")
+    btf = object_btf(obj)
+
+    def symbol(image, name, kind):
+        table = image.get_section_by_name(".symtab")
+        matches = table.get_symbol_by_name(name) if table else None
+        if not matches or len(matches) != 1 or matches[0]["st_info"]["type"] != kind or \
+                not isinstance(matches[0]["st_shndx"], int):
+            raise ValueError("KSU compatibility native symbol missing/ambiguous: " + name)
+        item = matches[0]
+        section = image.get_section(item["st_shndx"])
+        at, size = item["st_value"] - section["sh_addr"], item["st_size"]
+        if at < 0 or size <= 0 or at + size > section["sh_size"]:
+            raise ValueError("KSU compatibility symbol bounds: " + name)
+        return item, section, at, size
+
+    name = "msu_ksu_compat_layout"
+    item, section, at, size = symbol(elf, name, "STT_OBJECT")
+    if section.name != ".msu.ksu-compat.layout" or section["sh_type"] != "SHT_PROGBITS" or \
+            section["sh_flags"] & 7 != 2 or at or size != 56 or section["sh_size"] != size:
+        raise ValueError("KSU compatibility ABI must have one immutable/NX 56-byte section")
+    raw = section.data()
+    words = [int.from_bytes(raw[pos:pos + 4], "little") for pos in range(0, size, 4)]
+    if words[0] != 1 or object_words(obj, name) != words:
+        raise ValueError("KSU compatibility ABI schema/final/same-object bytes differ")
+    fields = {"owner": 3, "unlocked_ioctl": 5, "release": 9}
+    compat = words[7:9] != [0xffffffff, 0]
+    if compat:
+        fields["compat_ioctl"] = 7
+    fops = btf.named_structure_selected("file_operations", fields)
+    if fops["bytes"] != words[1] or not words[2] or words[2] & (words[2] - 1) or words[1] % words[2]:
+        raise ValueError("KSU compatibility file_operations size/alignment differs")
+    for member, index in fields.items():
+        field = fops["members"][member]
+        if (field["offset"], field["bytes"]) != tuple(words[index:index + 2]):
+            raise ValueError("KSU compatibility file_operations member differs: " + member)
+    callback = btf.named_structure_selected("callback_head", ("func",))
+    field = callback["members"]["func"]
+    if callback["bytes"] != words[11] or (field["offset"], field["bytes"]) != tuple(words[12:14]):
+        raise ValueError("KSU compatibility task_work layout differs")
+    members = {"msu_ksu_ioctl": "file_operations.unlocked_ioctl", "msu_ksu_release": "file_operations.release",
+        "msu_ksu_install_resume": "callback_head.func"}
+    if compat:
+        members["msu_ksu_compat_ioctl"] = "file_operations.compat_ioctl"
+    callbacks = {}
+    with obj.open("rb") as stream:
+        native = ELFFile(stream)
+        _, native_section, _, native_size = symbol(native, name, "STT_OBJECT")
+        if native_section.name != section.name or native_section["sh_flags"] & 7 != 2 or native_size != size:
+            raise ValueError("KSU compatibility omitted immutable same-TU provenance")
+        for function, member in members.items():
+            owner, field = member.split(".")
+            signature = btf.function(function)
+            if btf.member_function(owner, field) != "*" + signature:
+                raise ValueError("KSU compatibility callback differs from native member: " + function)
+            source, source_section, source_at, _ = symbol(native, function, "STT_FUNC")
+            final, final_section, final_at, _ = symbol(elf, function, "STT_FUNC")
+            if not source_section["sh_flags"] & 4 or not final_section["sh_flags"] & 4 or \
+                    source["st_value"] % 4 or final["st_value"] % 4:
+                raise ValueError("KSU compatibility callback is outside actual code: " + function)
+            prefix, object_type = None, None
+            if policy["mode"] == "kcfi":
+                if source_at < 4 or final_at < 4:
+                    raise ValueError("KSU compatibility callback lacks KCFI prefix: " + function)
+                object_type = int.from_bytes(source_section.data()[source_at - 4:source_at], "little")
+                prefix = int.from_bytes(final_section.data()[final_at - 4:final_at], "little")
+                if prefix != object_type:
+                    raise ValueError("KSU compatibility object/final KCFI mismatch: " + function)
+            callbacks[function] = dict(symbol=function, member=member, signature=signature,
+                offset=final["st_value"], kcfiPrefix=prefix, objectKcfiType=object_type,
+                objectKcfiTypeSource="actual-object-entry-prefix")
+    sources = {"runtime/ultra/identity/kernel/" + name: identity(selected_native_source(name))
+               for name in ("manager_ksu_compat.c", "manager_ksu_compat.h")}
+    for source in sources.values():
+        if not any(all(dependency[key] == source[key] for key in ("bytes", "sha256"))
+                   for dependency in provenance["dependencies"]):
+            raise ValueError("KSU compatibility ABI omitted selected source/header dependency")
+    configs = [entry for entry in provenance["dependencies"] if Path(entry["path"]).name == ".config"]
+    if len(configs) != 1:
+        raise ValueError("KSU compatibility ABI configuration dependency missing/ambiguous")
+    return dict(schemaVersion=1, symbol=name, offset=item["st_value"], bytes=size,
+        section=section.name, sectionFlags=section["sh_flags"], values=words,
+        compiledSha256=hashlib.sha256(raw).hexdigest(),
+        layouts=dict(file_operations=dict(fops, alignment=words[2]), callback_head=callback),
+        callbacks=callbacks, cfiPolicy=policy, claimSha256=sha(path),
+        sourceSelectionIdentity=RUNTIME_LAYOUT_SELECTION["identity"], sourceIdentities=sources,
+        objectIdentity=identity(obj), commandIdentity=identity(command),
+        dependencyReceiptIdentity=identity(target / "build-dependencies/manager_ksu_compat.json"),
+        dependencies=provenance["dependencies"], configIdentity=configs[0])
+
+
 def runtime_profiles_enabled():
     if RUNTIME_LAYOUT_SELECTION is None:
         return False
@@ -7187,6 +7587,8 @@ _runtime_parent_core_source_evolution = core_source_evolution
 
 
 def core_public_selection():
+    if CURRENT_SOURCE_SELECTION is not None:
+        return current_sources.public_selection(sys.modules[__name__])
     result = _runtime_parent_core_public_selection()
     if RUNTIME_LAYOUT_SELECTION is not None:
         result["runtimeLayoutSourceSelection"] = RUNTIME_LAYOUT_SELECTION["identity"]
@@ -7194,6 +7596,8 @@ def core_public_selection():
 
 
 def core_source_evolution():
+    if CURRENT_SOURCE_SELECTION is not None:
+        return current_sources.source_evolution(sys.modules[__name__])
     result = _runtime_parent_core_source_evolution()
     if RUNTIME_LAYOUT_SELECTION is not None:
         replacements = {row["logicalPath"]: row for row in RUNTIME_LAYOUT_SELECTION["files"]}
@@ -7217,6 +7621,8 @@ def main():
         "work/ultra-native-manager-claim-20261113/claim-entry/build"))
     parser.add_argument("--kernels", nargs="+", choices=KERNELS, default=KERNELS)
     parser.add_argument("--assets", type=Path, help="Publish all six payloads and support code to this assets directory")
+    parser.add_argument("--module-route-catalog", type=Path)
+    parser.add_argument("--module-route-plan", type=Path)
     parser.add_argument("--publish-existing", action="store_true",
                         help="Verify and package the exact existing six-family generation without compilation")
     parser.add_argument("--reference-abi-only", action="store_true",
@@ -7260,10 +7666,30 @@ def main():
     parser.add_argument("--host-retirement-source-selection-sha256")
     parser.add_argument("--runtime-layout-source-selection", type=Path)
     parser.add_argument("--runtime-layout-source-selection-sha256")
+    parser.add_argument("--freeze-current-sources", type=Path,
+                        help="Freeze current project claim sources and tools; perform no build")
+    parser.add_argument("--current-source-selection", type=Path,
+                        help="Build only the exact current-source generation, without historical overlays")
+    parser.add_argument("--current-source-selection-sha256")
     parser.add_argument("--kernel-source-618", type=Path)
     parser.add_argument("--kernel-objtree-618", type=Path)
     parser.add_argument("--kernel-toolchain-618", type=Path)
     args = parser.parse_args()
+    if args.freeze_current_sources:
+        if args.current_source_selection or args.assets or args.publish_existing or args.reference_abi_only:
+            parser.error("Current source freeze is a separate source-only operation")
+        print(json.dumps(current_sources.freeze_current_sources(sys.modules[__name__], args.freeze_current_sources)))
+        return 0
+    if bool(args.current_source_selection) != bool(args.current_source_selection_sha256):
+        parser.error("Current source selection path and exact SHA256 must be supplied together")
+    if args.current_source_selection:
+        historical = [value for key, value in vars(args).items()
+                      if (key.endswith("source_selection") and key != "current_source_selection")
+                      or key == "source_corrections"]
+        if any(historical):
+            parser.error("Current source selection excludes historical overlays")
+        current_sources.select_current_sources(sys.modules[__name__], args.current_source_selection,
+                                               args.current_source_selection_sha256)
     custom_618 = (args.kernel_source_618, args.kernel_objtree_618, args.kernel_toolchain_618)
     if any(custom_618):
         if not all(item is not None and item.is_dir() for item in custom_618):
@@ -7333,8 +7759,17 @@ def main():
         select_task_profile_sources(args.task_profile_source_selection, args.task_profile_source_selection_sha256)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    if args.assets and set(args.kernels) != set(KERNELS):
-        parser.error("--assets requires all six kernel families")
+    global MODULE_ROUTE_BINDING, MODULE_ROUTE_INPUTS
+    if bool(args.module_route_catalog) != bool(args.module_route_plan):
+        parser.error("module-route catalog and strict plan must be supplied together")
+    if args.module_route_catalog:
+        if not args.assets or set(args.kernels) != RAW_FAMILIES or RUNTIME_LAYOUT_SELECTION is None:
+            parser.error("module routes require assets, all four raw families and current runtime selection")
+        MODULE_ROUTE_BINDING = inspect_selected_catalog(args.module_route_catalog,
+            args.module_route_plan, RUNTIME_LAYOUT_SELECTION)
+        MODULE_ROUTE_INPUTS = (args.module_route_catalog, args.module_route_plan)
+    if args.assets and set(args.kernels) != set(KERNELS) and MODULE_ROUTE_BINDING is None:
+        parser.error("--assets requires six raw families or four raw plus actual strict legacy module routes")
     if args.publish_existing and (not args.assets or args.reference_abi_only):
         parser.error("--publish-existing requires --assets and excludes --reference-abi-only")
     if args.reference_abi_only and args.assets:
@@ -7344,21 +7779,25 @@ def main():
         (out / "reference-abi-results.json").write_text(
             json.dumps(references, indent=2) + "\n", newline="\n")
         return 0 if all(r["complete"] for r in references.values()) else 1
-    selection = upstream_source_freeze()
-    selected_inputs = [core_baseline_input(row["newPath"], ROOT / row["newPath"])
-                       for row in selection["sourceMigration"]["selectedInputs"]]
-    su_receipts = su_selected_receipts()
-    before = {str(s.relative_to(ROOT)): sha(s) for s in [*SOURCES, *PUBLICATION_GATE_INPUTS, *SUPPORT_SOURCES, *selected_inputs,
-              *su_source_paths(), *su_receipts, *core_selection_inputs(), *host_deployment_selection_inputs(),
-              *source_correction_inputs(), PROTOCOL, FRAME, *BUILD_TOOLS,
-              *su_source_paths(), *su_receipts, *core_selection_inputs(), *host_deployment_selection_inputs(),
-              *core_runtime_selection_inputs(), *host_durable_selection_inputs(), *host_initialization_inputs(), *task_profile_selection_inputs(),
-              *core_current_task_inputs(), *host_publication_inputs(), *host_sync_inputs(), *host_retirement_inputs(),
-              *runtime_layout_selection_inputs(), PROTOCOL, FRAME, *BUILD_TOOLS, *RAW_REFERENCE_INPUTS,
-              SOURCE_FREEZE, PARENT_FREEZE, BASE_FREEZE, SOURCE_CHANGESET, PARENT_CHANGESET, BASE_CHANGESET,
-              PUBLICATION_CONTACT, P2_HOST_DELTA, P2_ROUTE_DELTA, R09_FREEZE, R09_CHANGESET,
-              R09_BASELINE, R10_FREEZE, R10_CHANGESET, R10_BASELINE, R10_ADOPTION, SOURCE_MIGRATION,
-              BASE_FREEZE.with_name("BASELINE.json")]}
+    if CURRENT_SOURCE_SELECTION is not None:
+        before = {str(item.relative_to(ROOT)): sha(item)
+                  for item in current_sources.build_inputs(sys.modules[__name__])}
+    else:
+        selection = upstream_source_freeze()
+        selected_inputs = [core_baseline_input(row["newPath"], ROOT / row["newPath"])
+                           for row in selection["sourceMigration"]["selectedInputs"]]
+        su_receipts = su_selected_receipts()
+        before = {str(s.relative_to(ROOT)): sha(s) for s in [ROOT / "manager/build.gradle.kts", *SOURCES, *PUBLICATION_GATE_INPUTS, *SUPPORT_SOURCES, *selected_inputs,
+                  *su_source_paths(), *su_receipts, *core_selection_inputs(), *host_deployment_selection_inputs(),
+                  *source_correction_inputs(), PROTOCOL, FRAME, *BUILD_TOOLS,
+                  *su_source_paths(), *su_receipts, *core_selection_inputs(), *host_deployment_selection_inputs(),
+                  *core_runtime_selection_inputs(), *host_durable_selection_inputs(), *host_initialization_inputs(), *task_profile_selection_inputs(),
+                  *core_current_task_inputs(), *host_publication_inputs(), *host_sync_inputs(), *host_retirement_inputs(),
+                  *runtime_layout_selection_inputs(), PROTOCOL, FRAME, *BUILD_TOOLS, *RAW_REFERENCE_INPUTS,
+                  SOURCE_FREEZE, PARENT_FREEZE, BASE_FREEZE, SOURCE_CHANGESET, PARENT_CHANGESET, BASE_CHANGESET,
+                  PUBLICATION_CONTACT, P2_HOST_DELTA, P2_ROUTE_DELTA, R09_FREEZE, R09_CHANGESET,
+                  R09_BASELINE, R10_FREEZE, R10_CHANGESET, R10_BASELINE, R10_ADOPTION, SOURCE_MIGRATION,
+                  BASE_FREEZE.with_name("BASELINE.json")]}
     if args.publish_existing:
         from policy_payload_publish import publish_existing
         return publish_existing(globals(), out, args.assets.resolve(), before)
@@ -7395,7 +7834,10 @@ def main():
             shutil.copyfile(out / row["kernel"] / "claim.so", family / "claim.so")
             if "retirementSupport" in row:
                 shutil.copyfile(out / row["kernel"] / "support/bootstrap.bin", family / "bootstrap.bin")
-        write_runtime_manifest(assets, out, before, support, results)
+        if MODULE_ROUTE_BINDING is not None and inspect_selected_catalog(args.module_route_catalog,
+                args.module_route_plan, RUNTIME_LAYOUT_SELECTION) != MODULE_ROUTE_BINDING:
+            raise ValueError("Selected module routes changed during raw compilation")
+        write_runtime_manifest(assets, out, before, support, results, MODULE_ROUTE_BINDING)
     return 0 if passed else 1
 
 

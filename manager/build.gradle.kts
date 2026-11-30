@@ -26,12 +26,8 @@ protobuf {
     }
 }
 
-// --- 5.0.5 随包 Ultra SDK 构建身份（配置期读取，缺失即降级，构建不得失败） -------------
-// 身份清单优先级：runtime/maplesu-sdk/SDK-RELEASE.json（发布清单，导入脚本生成）
-// → evidence/ultra-sdk-505/sdk/sdk-build.json（构建清单）。两处都缺/不可解析时用默认值。
-// 读取结果注入 BuildConfig，与 runtime/maplesu-sdk/SDK-IDENTITY.cmake 注入 C++ 的宏
-// 同源（都由 sdk-build.json 派生），因此 Kotlin 侧与 getSdkBuildIdentity 回执可逐字段对齐。
-// 字段名两种清单形状不同（SCHEMA.md §5/§6），这里两种都接受；主文件缺某字段时由次文件补。
+// The selected source delivery supplies both Kotlin and native build identities.
+// Configuration supports source-only checks; preBuild verifies the complete delivery.
 data class UltraSdkIdentity(
     val buildId: String = "unknown",
     val sdkVersion: String = "unknown",
@@ -39,7 +35,6 @@ data class UltraSdkIdentity(
     val sdkSha256: String = "unknown",
     val helperSha256: String = "unknown",
     val helperBuildId: String = "unknown",
-    val keySlotOffset: Long = -1L,
     val source: String = "defaults",
 )
 
@@ -49,7 +44,7 @@ fun ultraSdkJson(file: File): Map<String, Any?>? = try {
         JsonSlurper().parse(file) as? Map<String, Any?>
     }
 } catch (t: Throwable) {
-    // 身份清单损坏同样不能失败：调用方退回默认值，来源记为该文件（便于定位坏文件）。
+    // The build task reports a missing or malformed selected identity.
     null
 }
 
@@ -83,43 +78,15 @@ if (providers.gradleProperty("maplesuUltraSdkDirectory").isPresent) {
         "An explicit SDK directory requires its verified release and generated identity"
     }
 }
-// schema §5 要求 sdk-build.json 在 evidence/ultra-sdk-505/sdk/ 与 evidence/ultra-sdk-505/ 各有一份
-// 字节一致的副本：SDK 重建期间 sdk/ 会被清空重建，根下副本保证配置期仍能取到身份。
-val ultraSdkBuildManifestPath = listOf(
-    "evidence/ultra-sdk-505/sdk/sdk-build.json",
-    "evidence/ultra-sdk-505/sdk-build.json",
-).firstOrNull { rootProject.file(it).isFile }
-val ultraSdkBuildManifest = ultraSdkBuildManifestPath?.let { ultraSdkJson(rootProject.file(it)) }
 val ultraSdkIdentity = UltraSdkIdentity(
-    buildId = ultraSdkIdentityManifest?.ultraSdkText("sdkBuildId")
-        ?: ultraSdkBuildManifest?.ultraSdkText("sdkBuildId") ?: "unknown",
-    sdkVersion = ultraSdkIdentityManifest?.ultraSdkText("sdkVersion")
-        ?: ultraSdkBuildManifest?.ultraSdkText("sdkVersion") ?: "unknown",
-    helperSize = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkNumber("size")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("helper")?.ultraSdkNumber("size") ?: -1L,
-    sdkSha256 = ultraSdkIdentityManifest?.ultraSdkObject("archive")?.ultraSdkText("sha256")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("artifacts")?.ultraSdkObject("archive")?.ultraSdkText("sha256")
-        ?: ultraSdkBuildManifest?.ultraSdkText("sdkSha256") ?: "unknown",
-    helperSha256 = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkText("normalizedSha256")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("helper")?.ultraSdkText("normalizedSha256")
-        ?: ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkText("sha256")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("helper")?.ultraSdkText("sha256")
-        ?: ultraSdkBuildManifest?.ultraSdkText("helperSha256") ?: "unknown",
-    helperBuildId = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkText("buildId")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("helper")?.ultraSdkText("buildId")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("bootstrap")?.ultraSdkText("elfBuildId")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("bootstrap")?.ultraSdkText("buildId") ?: "unknown",
-    keySlotOffset = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkNumber("keySlotOffset")
-        ?: ultraSdkIdentityManifest?.ultraSdkNumber("keySlotOffset")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("helper")?.ultraSdkNumber("keySlotOffset")
-        ?: ultraSdkBuildManifest?.ultraSdkObject("bootstrap")?.ultraSdkNumber("keySlotOffset")
-        ?: ultraSdkBuildManifest?.ultraSdkNumber("keySlotOffset")
-        ?: -1L,
-    source = when {
-        ultraSdkIdentityManifest != null -> ultraSdkDirectory.resolve("SDK-RELEASE.json").relativeTo(rootProject.projectDir).invariantSeparatorsPath
-        ultraSdkBuildManifest != null -> ultraSdkBuildManifestPath ?: "defaults"
-        else -> "defaults"
-    },
+    buildId = ultraSdkIdentityManifest?.ultraSdkText("sdkBuildId") ?: "unknown",
+    sdkVersion = ultraSdkIdentityManifest?.ultraSdkText("sdkVersion") ?: "unknown",
+    helperSize = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkNumber("size") ?: -1L,
+    sdkSha256 = ultraSdkIdentityManifest?.ultraSdkObject("archive")?.ultraSdkText("sha256") ?: "unknown",
+    helperSha256 = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkText("sha256") ?: "unknown",
+    helperBuildId = ultraSdkIdentityManifest?.ultraSdkObject("helper")?.ultraSdkText("buildId") ?: "unknown",
+    source = if (ultraSdkIdentityManifest != null)
+        ultraSdkDirectory.resolve("SDK-RELEASE.json").relativeTo(rootProject.projectDir).invariantSeparatorsPath else "defaults",
 )
 
 // 5.0.5 验收开关：只有显式 -PmaplesuSdkAcceptanceRelease=true 才把 instrumentation 跑在
@@ -130,6 +97,7 @@ android {
     namespace = "com.maplesu.core"
     compileSdk { version = release(37) { minorApiLevel = 0 } }
     buildToolsVersion = "37.0.0"
+    ndkVersion = "26.1.10909125"
     // Normal's kernel APK verifier accepts v2 signatures and verity padding only.
     // AGP dependency metadata adds block 0x504b4453 and prevents manager recognition.
     dependenciesInfo { includeInApk = false }
@@ -140,7 +108,14 @@ android {
         versionCode = 50201
         versionName = "5.2.1"
         buildConfigField("boolean", "IS_PR_BUILD", "false")
-        // 5.0.5 随包构建身份：未导入 SDK 时全部为 unknown / -1，构建照常成功。
+        ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DANDROID_STL=c++_static",
+                    "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384")
+            }
+        }
+        // Values describe the selected, verified source delivery.
         buildConfigField("String", "ULTRA_SDK_BUILD_ID", ultraSdkJavaString(ultraSdkIdentity.buildId))
         buildConfigField(
             "String", "ULTRA_SDK_UPSTREAM_VERSION", ultraSdkJavaString(ultraSdkIdentity.sdkVersion))
@@ -151,7 +126,6 @@ android {
             "String", "ULTRA_SDK_HELPER_SHA256", ultraSdkJavaString(ultraSdkIdentity.helperSha256))
         buildConfigField(
             "String", "ULTRA_SDK_HELPER_BUILD_ID", ultraSdkJavaString(ultraSdkIdentity.helperBuildId))
-        buildConfigField("long", "ULTRA_SDK_KEY_SLOT_OFFSET", "${ultraSdkIdentity.keySlotOffset}L")
         buildConfigField("String", "ULTRA_POLICY_BACKEND_SHA256", ultraSdkJavaString(policyBootExpectedSha256))
         buildConfigField("long", "ULTRA_POLICY_BACKEND_BYTES", "${policyBootExpectedBytes}L")
         buildConfigField(
@@ -227,6 +201,14 @@ android {
     // 多目录方案并入 main；边界由 KsuSourceIsolationTest 机器校验（目录 + import 规则）。
     sourceSets["main"].kotlin.srcDir("src/ksu/java")
     sourceSets["main"].kotlin.srcDir(rootProject.file("jailbreak-providers/maplesu-93260/src/main/kotlin"))
+    // Current Normal JNI comes from CMake; retained companions have one generated source.
+    sourceSets["main"].jniLibs.setSrcDirs(emptyList<String>())
+    externalNativeBuild {
+        cmake {
+            path = rootProject.file("third_party/kernelsu/applied/manager/app/src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
@@ -260,13 +242,43 @@ android {
         // runtime/maplesu-sdk/PROVENANCE.json. Stripping the bridge would change the
         // bytes the deployment receipt records, so keep them.
         keepDebugSymbols += "**/libmaplesu_ultra_bridge.so"
-        // KSU JNI (W12d): built by third_party/kernelsu/scripts/build_jni.sh (NDK 26.1,
-        // 16KB page). ksu-payload.json records their exact sha256, and the KSU facade is
-        // validated against those bytes; AGP strip would change them, so keep them intact.
+        // Normal JNI is compiled from the current applied source with 16KB page alignment.
+        // Keep exact source-built bytes for final APK provenance verification.
         keepDebugSymbols += "**/libmaplesu_ksu.so"
         keepDebugSymbols += "**/libksud_ksu.so"
         keepDebugSymbols += "**/libadbroot.so"
     }
+}
+
+abstract class PackageNormalRetainedJni : DefaultTask() {
+    @get:InputFiles @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val libraries: ConfigurableFileCollection
+    @get:InputDirectory abstract val sourceDirectory: DirectoryProperty
+    @get:OutputDirectory abstract val jniDirectory: DirectoryProperty
+
+    @TaskAction fun packageLibraries() {
+        val source = sourceDirectory.get().asFile
+        val output = jniDirectory.get().asFile
+        if (output.isDirectory) output.listFiles()?.forEach { it.deleteRecursively() }
+        libraries.forEach { library ->
+            val target = output.resolve(library.relativeTo(source))
+            target.parentFile.mkdirs()
+            library.copyTo(target, overwrite = true)
+        }
+    }
+}
+val normalPayloadDirectory = providers.gradleProperty("maplesuNormalPayloadDirectory")
+    .map { rootProject.file(it) }.getOrElse(layout.projectDirectory.dir("src/main/jniLibs").asFile)
+val packageNormalRetainedJni = tasks.register<PackageNormalRetainedJni>("packageNormalRetainedJni") {
+    sourceDirectory.set(normalPayloadDirectory)
+    libraries.from(fileTree(normalPayloadDirectory) {
+        include("**/*.so")
+        exclude("**/libmaplesu_ksu.so", "**/libadbroot.so")
+    })
+    jniDirectory.set(layout.buildDirectory.dir("generated/normalRetainedJni"))
+}
+androidComponents.onVariants { variant ->
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(packageNormalRetainedJni, PackageNormalRetainedJni::jniDirectory)
 }
 
 // androidTest 签名（5.0.5 验收）：`testBuildType = "release"` 只决定测试组件按哪个变体
@@ -652,7 +664,13 @@ val packagePolicyHooks = tasks.register<PackagePolicyHooks>("packagePolicyHooks"
 }
 // Select a fresh claim cohort without retaining duplicate static payload assets.
 abstract class PackageUltraManagerClaim : DefaultTask() {
+    @get:Input abstract val appVersion: Property<String>
+    @get:Input abstract val releaseVersionCode: Property<Int>
+    @get:InputFiles abstract val routeInputs: ConfigurableFileCollection
+    @get:Input abstract val pythonExecutable: Property<String>
+    @get:Inject abstract val execOperations: ExecOperations
     @get:InputDirectory abstract val claimDirectory: DirectoryProperty
+    @get:InputFile @get:Optional abstract val publicationReceipt: RegularFileProperty
     @get:InputDirectory abstract val mainAssetsDirectory: DirectoryProperty
     @get:OutputDirectory abstract val assetsDirectory: DirectoryProperty
 
@@ -681,15 +699,174 @@ abstract class PackageUltraManagerClaim : DefaultTask() {
         return sha.digest().joinToString("") { "%02x".format(it) }
     }
 
+    private fun publicationSourceInputs(manifest: Map<String, Any?>,
+        inputs: Map<String, Any?>): Map<String, String> {
+        if (!publicationReceipt.isPresent) return emptyMap()
+        fun objectValue(value: Any?): Map<String, Any?> =
+            (value as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+                ?: error("ULTRA_CLAIM_PUBLICATION_OBJECT")
+        fun rows(value: Any?) = (value as? List<*>)?.map { objectValue(it) }
+            ?: error("ULTRA_CLAIM_PUBLICATION_ROWS")
+        val checked = mutableSetOf<String>()
+        fun bound(value: Any?, file: File? = null): File {
+            val row = objectValue(value)
+            val actual = file ?: project.rootProject.file(row["path"] as? String
+                ?: error("ULTRA_CLAIM_PUBLICATION_PATH"))
+            val key = actual.canonicalPath + ":" + row["bytes"] + ":" + row["sha256"]
+            if (checked.add(key)) check(actual.isFile &&
+                actual.length() == (row["bytes"] as? Number)?.toLong() && digest(actual) == row["sha256"]) {
+                "ULTRA_CLAIM_PUBLICATION_IDENTITY:${actual.path}"
+            }
+            return actual
+        }
+        fun document(value: Any?) = readClaimJson(bound(value))
+            ?: error("ULTRA_CLAIM_PUBLICATION_JSON")
+        val receipt = readClaimJson(publicationReceipt.get().asFile)
+            ?: error("ULTRA_CLAIM_PUBLICATION_REQUIRED")
+        check(receipt["schema"] == "maplesu-claim-publication-input-adoption/1" &&
+            receipt["passed"] == true && receipt["rawManifestBytesPreserved"] == true &&
+            receipt["rawCompilationProvenanceChanged"] == false) { "ULTRA_CLAIM_PUBLICATION_SCHEMA" }
+        val manifestFile = claimDirectory.get().file("manifest.json").asFile
+        bound(receipt["manifest"], manifestFile)
+        bound(receipt["originalManifest"], manifestFile)
+        val original = document(receipt["originalPublication"])
+        check(original["schema"] == "maplesu-existing-claim-publication/1" &&
+            original["inputs"] == inputs && original["moduleRoutes"] == manifest["moduleRoutes"] &&
+            receipt["nativeModuleRoutes"] == manifest["moduleRoutes"] &&
+            (receipt["publicationInputs"] as? Number)?.toInt() == inputs.size) {
+            "ULTRA_CLAIM_PUBLICATION_RAW_BINDING"
+        }
+        bound(original["manifest"], manifestFile)
+        val binding = document(receipt["binding"])
+        check(binding["schema"] == "maplesu-native-owner-final-binding/1" &&
+            binding["deltas"] == receipt["publicationOnlyDeltas"]) { "ULTRA_CLAIM_PUBLICATION_NATIVE_BINDING" }
+        val deltas = rows(binding["deltas"])
+        val names = setOf("Kbuild", "package.py", "legacy_direct_modpost.py",
+            "legacy_cfi_contract.py", "task_profile_legacy.py")
+        val expectedPaths = names.map { "runtime/ultra/boot/init-bridge/$it" }.toSet()
+        check(deltas.size == expectedPaths.size && deltas.map { it["path"] }.toSet() == expectedPaths &&
+            deltas.all { it["kind"] == "productionTool" }) { "ULTRA_CLAIM_PUBLICATION_DELTA_SET" }
+        val consumers = rows(receipt["consumerSourceDeltas"])
+        check(consumers.size == 1 && consumers.single()["path"] == "manager/build.gradle.kts") {
+            "ULTRA_CLAIM_PUBLICATION_CONSUMER_SET"
+        }
+        bound(receipt["consumerSourceBaseline"])
+        check(objectValue(consumers.single()["before"]).let { before ->
+            val baseline = objectValue(receipt["consumerSourceBaseline"])
+            before["bytes"] == baseline["bytes"] && before["sha256"] == baseline["sha256"]
+        }) { "ULTRA_CLAIM_PUBLICATION_CONSUMER_BEFORE" }
+        val current = document(binding["current"])
+        val currentFiles = rows(current["files"]).associateBy { it["logicalPath"] }
+        val currentTools = rows(current["tools"]).associateBy { it["path"] }
+        val adopted = (deltas + consumers).associate { row ->
+            val path = row["path"] as String
+            val before = objectValue(row["before"])
+            val after = objectValue(row["after"])
+            check(inputs.entries.single { it.key.replace('\\', '/') == path }.value == before["sha256"]) {
+                "ULTRA_CLAIM_PUBLICATION_BEFORE:$path"
+            }
+            bound(after, project.rootProject.file(path))
+            if (path in expectedPaths) {
+                val selected = currentFiles[path]?.get("after") ?: currentTools[path]
+                check(objectValue(selected).let { it["bytes"] == after["bytes"] && it["sha256"] == after["sha256"] }) {
+                    "ULTRA_CLAIM_PUBLICATION_NATIVE_SOURCE:$path"
+                }
+            }
+            path to (after["sha256"] as String)
+        }
+        fun compiledSource(value: Any?, copy: File? = null) {
+            val row = objectValue(value)
+            val path = (row["path"] as String).replace('\\', '/')
+            check(path.substringAfterLast('/') !in names + "build.gradle.kts") {
+                "ULTRA_CLAIM_PUBLICATION_COMPILED_DELTA:$path"
+            }
+            bound(row)
+            if (copy != null) bound(row, copy)
+        }
+        val families = rows(original["families"])
+        val dependencySets = rows(receipt["rawDependencyReceipts"])
+        check(families.map { it["kernel"] }.toSet() == objectValue(manifest["payloads"]).keys &&
+            families.size == objectValue(manifest["payloads"]).size &&
+            dependencySets.map { it["kernel"] }.toSet() == families.map { it["kernel"] }.toSet() &&
+            dependencySets.size == families.size) { "ULTRA_CLAIM_PUBLICATION_FAMILY_SET" }
+        families.forEach { family ->
+            val compiledFile = bound(family["inputs"])
+            val target = compiledFile.parentFile
+            val compiled = readClaimJson(compiledFile) ?: error("ULTRA_CLAIM_PUBLICATION_COMPILED_INPUTS")
+            val rawSelection = objectValue(compiled["runtimeLayoutSourceSelection"])
+            val rawFreeze = document(rawSelection["identity"])
+            fun normalizedSources(value: Any?) = rows(value).map { row ->
+                val source = objectValue(row["after"])
+                row + ("after" to (source + ("path" to project.rootProject.file(source["path"] as String).canonicalPath)))
+            }
+            check(normalizedSources(rawFreeze["files"]) == normalizedSources(rawSelection["files"])) {
+                "ULTRA_CLAIM_PUBLICATION_RAW_FREEZE"
+            }
+            rows(rawFreeze["files"]).forEach { source ->
+                check(inputs.entries.single { it.key.replace('\\', '/') == source["logicalPath"] }.value ==
+                    objectValue(source["after"])["sha256"]) { "ULTRA_CLAIM_PUBLICATION_RAW_SOURCE" }
+            }
+            rows(compiled["inputs"]).forEach { source ->
+                compiledSource(source["sourceIdentity"], target.resolve(source["copy"] as String))
+            }
+            rows(compiled["buildTools"]).forEach { compiledSource(it) }
+            val dependencies = target.resolve("build-dependencies").listFiles { file -> file.extension == "json" }
+                ?: error("ULTRA_CLAIM_PUBLICATION_DEPENDENCIES")
+            check(dependencies.isNotEmpty()) { "ULTRA_CLAIM_PUBLICATION_DEPENDENCIES" }
+            val expectedDependencies = rows(dependencySets.single { it["kernel"] == family["kernel"] }["receipts"])
+            check(expectedDependencies.map { project.rootProject.file(it["path"] as String).canonicalPath }.toSet() ==
+                dependencies.map { it.canonicalPath }.toSet() && expectedDependencies.size == dependencies.size) {
+                "ULTRA_CLAIM_PUBLICATION_DEPENDENCY_SET"
+            }
+            expectedDependencies.forEach { bound(it) }
+            dependencies.forEach { file ->
+                val proof = readClaimJson(file) ?: error("ULTRA_CLAIM_PUBLICATION_DEPENDENCY_JSON")
+                check(proof["complete"] == true) { "ULTRA_CLAIM_PUBLICATION_DEPENDENCY_INCOMPLETE" }
+                for ((key, name) in mapOf("objectIdentity" to "${file.nameWithoutExtension}.o",
+                    "commandIdentity" to ".${file.nameWithoutExtension}.o.cmd",
+                    "workingDirectoryIdentity" to "kbuild-working-directory.txt")) bound(proof[key], target.resolve(name))
+                bound(proof["sourceIdentity"], target.resolve("${file.nameWithoutExtension}.c"))
+                rows(proof["dependencies"]).forEach { dependency ->
+                    check((dependency["path"] as String).replace('\\', '/').substringAfterLast('/') !in names + "build.gradle.kts") {
+                        "ULTRA_CLAIM_PUBLICATION_COMPILED_DELTA"
+                    }
+                    bound(dependency, target.resolve(dependency["archivePath"] as String))
+                }
+            }
+        }
+        objectValue(manifest["support"]).values.forEach { support ->
+            rows(document(objectValue(support)["sourceInputsIdentity"])["files"]).forEach { source ->
+                compiledSource(source["selectedSource"])
+                compiledSource(source["compiledCopy"])
+            }
+        }
+        return adopted
+    }
+
     @TaskAction fun packageEntries() {
         val claim = claimDirectory.get().asFile
         val manifest = readClaimJson(claim.resolve("manifest.json"))
             ?: error("ULTRA_CLAIM_MANIFEST_REQUIRED")
+        check(manifest["appVersion"] == appVersion.get() &&
+            (manifest["versionCode"] as? Int) == releaseVersionCode.get()) {
+            "ULTRA_CLAIM_RELEASE_VERSION_MISMATCH"
+        }
         val payloads = manifest.claimObject("payloads") ?: error("ULTRA_CLAIM_PAYLOADS_REQUIRED")
         val families = setOf("android12-5.10", "android13-5.15", "android14-6.1",
             "android15-6.6", "android16-6.12", "android17-6.18")
-        check(payloads.keys.containsAll(families) && payloads.keys.all { it.matches(Regex("android[0-9]+-[0-9]+\\.[0-9]+")) }) {
+        val moduleRoutes = manifest.claimObject("moduleRoutes")
+        val expectedRaw = if (moduleRoutes == null) families else families - setOf("android12-5.10", "android13-5.15")
+        check((if (moduleRoutes == null) payloads.keys.containsAll(expectedRaw) else payloads.keys == expectedRaw) &&
+            payloads.keys.all { it.matches(Regex("android[0-9]+-[0-9]+\\.[0-9]+")) }) {
             "ULTRA_CLAIM_FAMILY_CLOSURE"
+        }
+        if (moduleRoutes != null) {
+            val catalog = project.layout.buildDirectory.file("generated/ultraInitBridgeAssets/ultra-init-bridge/catalog.json").get().asFile
+            check(catalog.isFile) { "ULTRA_CLAIM_MODULE_CATALOG_REQUIRED" }
+            execOperations.exec {
+                commandLine(pythonExecutable.get(), project.rootProject.file("scripts/policy_claim_routes.py").absolutePath,
+                    "--claim-manifest", claim.resolve("manifest.json").absolutePath, "--catalog", catalog.absolutePath)
+            }.assertNormalExitValue()
         }
         val support = manifest.claimObject("support") ?: error("ULTRA_CLAIM_SUPPORT_REQUIRED")
         check(support.keys == setOf("bootstrap", "materializer", "permissions")) {
@@ -754,12 +931,14 @@ abstract class PackageUltraManagerClaim : DefaultTask() {
             }
             if ((manifest["schemaVersion"] as? Number)?.toInt() == 2) {
                 val descriptor = row as? Map<*, *> ?: error("ULTRA_CLAIM_METADATA:$family")
-                check(descriptor["metadataEncoding"] == "gzip-chunks-v1") { "ULTRA_CLAIM_METADATA:$family" }
+                val encoding = descriptor["metadataEncoding"]
+                check(encoding in setOf("gzip-chunks-v1", "xz-chunks-v1")) { "ULTRA_CLAIM_METADATA:$family" }
+                val codec = if (encoding == "xz-chunks-v1") "xz" else "gzip"
                 val chunks = descriptor["chunks"] as? List<*> ?: error("ULTRA_CLAIM_CHUNKS:$family")
                 check(chunks.size in 1..8) { "ULTRA_CLAIM_CHUNKS:$family" }
                 val paths = mutableSetOf<String>()
-                val gzipDigest = MessageDigest.getInstance("SHA-256")
-                var gzipBytes = 0L
+                val compressedDigest = MessageDigest.getInstance("SHA-256")
+                var compressedBytes = 0L
                 chunks.forEach { value ->
                     val chunk = value as? Map<*, *> ?: error("ULTRA_CLAIM_CHUNK:$family")
                     val path = chunk["path"] as? String ?: error("ULTRA_CLAIM_CHUNK_PATH:$family")
@@ -770,19 +949,19 @@ abstract class PackageUltraManagerClaim : DefaultTask() {
                     val bytes = (chunk["bytes"] as? Number)?.toLong() ?: 0L
                     check(bytes in 1L..524288L) { "ULTRA_CLAIM_CHUNK_SIZE:$path" }
                     verify(path, chunk)
-                    gzipBytes += bytes
-                    check(gzipBytes <= 4194304L) { "ULTRA_CLAIM_METADATA_SIZE:$family" }
+                    compressedBytes += bytes
+                    check(compressedBytes <= 4194304L) { "ULTRA_CLAIM_METADATA_SIZE:$family" }
                     claim.resolve(path).inputStream().use { input ->
                         val buffer = ByteArray(65536)
                         while (true) {
                             val count = input.read(buffer)
                             if (count < 0) break
-                            gzipDigest.update(buffer, 0, count)
+                            compressedDigest.update(buffer, 0, count)
                         }
                     }
                 }
-                check(gzipBytes == (descriptor["gzipBytes"] as? Number)?.toLong() &&
-                    gzipDigest.digest().joinToString("") { "%02x".format(it) } == descriptor["gzipSha256"]) {
+                check(compressedBytes == (descriptor["${codec}Bytes"] as? Number)?.toLong() &&
+                    compressedDigest.digest().joinToString("") { "%02x".format(it) } == descriptor["${codec}Sha256"]) {
                     "ULTRA_CLAIM_METADATA_CHANGED:$family"
                 }
             }
@@ -793,9 +972,12 @@ abstract class PackageUltraManagerClaim : DefaultTask() {
         }.toSet() == expectedFiles) { "ULTRA_CLAIM_FILE_SET" }
         val inputs = manifest.claimObject("inputs") ?: error("ULTRA_CLAIM_SOURCES_REQUIRED")
         check(inputs.isNotEmpty()) { "ULTRA_CLAIM_SOURCES_EMPTY" }
+        val publicationInputs = publicationSourceInputs(manifest, inputs)
         inputs.forEach { (path, sha) ->
             val source = project.rootProject.file(path.replace('\\', '/'))
-            check(source.isFile && digest(source) == sha) { "ULTRA_CLAIM_SOURCE_CHANGED:$path" }
+            check(source.isFile && digest(source) == (publicationInputs[path.replace('\\', '/')] ?: sha)) {
+                "ULTRA_CLAIM_SOURCE_CHANGED:$path"
+            }
         }
         project.sync {
             from(mainAssetsDirectory) { exclude("ultra-manager-claim/**") }
@@ -806,17 +988,33 @@ abstract class PackageUltraManagerClaim : DefaultTask() {
 }
 val ultraManagerClaimDirectory = providers.gradleProperty("maplesuUltraClaimDirectory").orNull
 val packageUltraManagerClaim = tasks.register<PackageUltraManagerClaim>("packageUltraManagerClaim") {
+    appVersion.set(android.defaultConfig.versionName!!)
+    releaseVersionCode.set(android.defaultConfig.versionCode!!)
     if (ultraManagerClaimDirectory != null) claimDirectory.set(rootProject.file(ultraManagerClaimDirectory))
+    providers.gradleProperty("maplesuUltraClaimPublicationReceipt").orNull?.let {
+        publicationReceipt.set(rootProject.file(it))
+        outputs.upToDateWhen { false }
+    }
+    pythonExecutable.set(providers.gradleProperty("maplesuPython")
+        .orElse(providers.environmentVariable("MAPLESU_PYTHON")).getOrElse("python"))
+    routeInputs.from(rootProject.file("scripts/policy_claim_routes.py"),
+        layout.buildDirectory.dir("generated/ultraInitBridgeAssets/ultra-init-bridge"),
+        rootProject.fileTree("runtime/ultra/boot/init-bridge") { include("*.py") })
     mainAssetsDirectory.set(layout.projectDirectory.dir("src/main/assets"))
     assetsDirectory.set(layout.buildDirectory.dir("generated/selectedMainAssets"))
 }
 if (ultraManagerClaimDirectory != null) {
     android.sourceSets["main"].assets.setSrcDirs(emptyList<String>())
 }
+// A formal Release must select a freshly built, version-checked claim cohort.
+tasks.matching { it.name == "mergeReleaseAssets" }.configureEach {
+    doFirst { check(ultraManagerClaimDirectory != null) { "ULTRA_CLAIM_FRESH_GENERATION_REQUIRED" } }
+}
 abstract class PackageUltraInitBridge : DefaultTask() {
     @get:InputDirectory abstract val sourceDirectory: DirectoryProperty
     @get:Input abstract val targetArguments: MapProperty<String, String>
     @get:Input abstract val catalogPlanPath: Property<String>
+    @get:Input abstract val componentCatalogPlanPath: Property<String>
     @get:InputFiles abstract val targetFiles: ConfigurableFileCollection
     @get:Input abstract val pythonExecutable: Property<String>
     @get:OutputDirectory abstract val assetsDirectory: DirectoryProperty
@@ -841,7 +1039,12 @@ abstract class PackageUltraInitBridge : DefaultTask() {
         val required = listOf("target-boot", "kernel-image", "kernel-build", "target-config",
             "symvers", "bridge", "handoff", "handoff-verifier", "target-identity", "target-contract")
         val selected = targetArguments.get()
-        val missing = required.filter { selected[it].isNullOrBlank() }.toMutableList()
+        val exactBundle = selected.isNotEmpty()
+        val exactCatalog = catalogPlanPath.get().isNotEmpty()
+        val missing = (if (exactBundle) required.filter { selected[it].isNullOrBlank() } else emptyList()).toMutableList()
+        if (!exactBundle && !exactCatalog && componentCatalogPlanPath.get().isEmpty()) {
+            missing += "catalog plan or exact target inputs"
+        }
         selected.filterKeys { it != "credential-symbol" }.forEach { (name, path) ->
             val file = project.rootProject.file(path)
             if (if (name == "kernel-build") !file.isDirectory else !file.isFile) missing += "$name:$path"
@@ -864,25 +1067,27 @@ abstract class PackageUltraInitBridge : DefaultTask() {
         // package.py publishes its manifest last and requires a fresh output directory.
         project.delete(bundle)
         assets.mkdirs()
+        if (!exactBundle && !exactCatalog) bundle.mkdirs()
         val arguments = mutableListOf(pythonExecutable.get(),
             sourceDirectory.get().file("package.py").asFile.absolutePath)
         selected.forEach { (name, value) -> arguments += listOf("--$name",
             if (name == "credential-symbol") value else project.rootProject.file(value).absolutePath) }
         arguments += listOf("--output", bundle.absolutePath)
-        result["command"] = arguments
+        if (exactBundle) result["command"] = arguments
+        else result["packageMode"] = if (exactCatalog) "exact-catalog-only" else "component-catalog-only"
         result["status"] = "RUNNING"
         saveReceipt()
-        val execution = execOperations.exec {
+        val exitCode = if (exactBundle) execOperations.exec {
             workingDir(project.rootProject.projectDir)
             commandLine(arguments)
             isIgnoreExitValue = true
-        }
-        result["exitCode"] = execution.exitValue
-        if (execution.exitValue == 0 && catalogPlanPath.get().isNotEmpty()) {
+        }.exitValue else 0
+        result["exitCode"] = exitCode
+        if (exitCode == 0 && catalogPlanPath.get().isNotEmpty()) {
             val catalogArguments = listOf(pythonExecutable.get(),
                 sourceDirectory.get().file("package_catalog.py").asFile.absolutePath,
                 "--plan", project.rootProject.file(catalogPlanPath.get()).absolutePath,
-                "--output", bundle.absolutePath, "--append-to-default")
+                "--output", bundle.absolutePath) + (if (exactBundle) listOf("--append-to-default") else emptyList())
             result["catalogCommand"] = catalogArguments
             result["status"] = "CATALOG_RUNNING"
             saveReceipt()
@@ -898,13 +1103,35 @@ abstract class PackageUltraInitBridge : DefaultTask() {
                 error("Ultra init bridge catalog packaging failed; receipt=$receipt")
             }
         }
-        result["status"] = if (execution.exitValue == 0) "PACKAGED" else "PACKAGE_FAILED"
-        if (execution.exitValue == 0) {
-            check(bundle.resolve("manifest.json").isFile) { "ULTRA_BRIDGE_MANIFEST_MISSING" }
+        if (exitCode == 0 && componentCatalogPlanPath.get().isNotEmpty()) {
+            val componentArguments = listOf(pythonExecutable.get(),
+                sourceDirectory.get().file("package_catalog.py").asFile.absolutePath,
+                "--plan", project.rootProject.file(componentCatalogPlanPath.get()).absolutePath,
+                "--output", bundle.absolutePath, "--append-to-default")
+            result["componentCatalogCommand"] = componentArguments
+            result["status"] = "COMPONENT_CATALOG_RUNNING"
+            saveReceipt()
+            val componentExecution = execOperations.exec {
+                workingDir(project.rootProject.projectDir)
+                commandLine(componentArguments)
+                isIgnoreExitValue = true
+            }
+            result["componentCatalogExitCode"] = componentExecution.exitValue
+            if (componentExecution.exitValue != 0) {
+                result["status"] = "COMPONENT_CATALOG_FAILED"
+                saveReceipt()
+                error("Ultra KMI component catalog packaging failed; receipt=$receipt")
+            }
+        }
+        result["status"] = if (exitCode == 0) "PACKAGED" else "PACKAGE_FAILED"
+        if (exitCode == 0) {
+            check(bundle.resolve(if (exactBundle || exactCatalog) "manifest.json" else "catalog-kmi.json").isFile) {
+                "ULTRA_BRIDGE_MANIFEST_MISSING"
+            }
             result["files"] = bundle.walkTopDown().filter { it.isFile }.sortedBy { it.path }.map(::identity).toList()
         }
         saveReceipt()
-        check(execution.exitValue == 0) { "Ultra init bridge packaging failed; receipt=$receipt" }
+        check(exitCode == 0) { "Ultra init bridge packaging failed; receipt=$receipt" }
     }
 }
 val ultraInitBridgeArguments = listOf("target-boot", "kernel-image", "kernel-build", "target-config", "symvers",
@@ -912,16 +1139,19 @@ val ultraInitBridgeArguments = listOf("target-boot", "kernel-image", "kernel-bui
     "btf", "session-abi", "task-profile-abi", "credential-file", "credential-symbol").mapNotNull { name ->
     providers.gradleProperty("maplesuInitBridge." + name).orNull?.let { name to it }
 }.toMap()
+val ultraInitBridgeComponentPlan = providers.gradleProperty("maplesuInitBridge.component-catalog-plan").orElse("")
 val packageUltraInitBridge = tasks.register<PackageUltraInitBridge>("packageUltraInitBridge") {
     sourceDirectory.set(rootProject.layout.projectDirectory.dir("runtime/ultra/boot/init-bridge"))
     targetArguments.set(ultraInitBridgeArguments)
     catalogPlanPath.set(providers.gradleProperty("maplesuInitBridge.catalog-plan").orElse(""))
-    targetFiles.from(catalogPlanPath.map { value ->
+    componentCatalogPlanPath.set(ultraInitBridgeComponentPlan)
+    fun catalogInputs(value: String): List<File> =
         if (value.isEmpty()) emptyList<File>() else {
             val plan = rootProject.file(value)
             check(plan.isFile) { "ULTRA_CATALOG_PLAN_MISSING:$plan" }
             val declared = JsonSlurper().parse(plan) as? Map<*, *> ?: error("ULTRA_CATALOG_PLAN_SCHEMA")
-            val rows = declared["variants"] as? List<*> ?: error("ULTRA_CATALOG_PLAN_VARIANTS")
+            val rowsKey = if (declared["schema"] == "maplesu-init-bridge-catalog-plan/2") "components" else "variants"
+            val rows = declared[rowsKey] as? List<*> ?: error("ULTRA_CATALOG_PLAN_VARIANTS")
             val inputs = mutableListOf(plan)
             fun planFile(value: String): File = File(value).let { if (it.isAbsolute) it else File(plan.parentFile, value) }
             rows.forEach { value ->
@@ -943,10 +1173,16 @@ val packageUltraInitBridge = tasks.register<PackageUltraInitBridge>("packageUltr
                 val original = ((provenance["inputs"] as? Map<*, *>)?.get("bridge") as? Map<*, *>)?.get("path") as? String
                     ?: error("ULTRA_CATALOG_ORIGINAL_MODULE")
                 inputs += File(original)
+                if (rowsKey == "components" || (manifest["schemaVersion"] as? Number)?.toInt() == 3) {
+                    (provenance["inputs"] as? Map<*, *> ?: error("ULTRA_CATALOG_COMPONENT_INPUTS")).values.forEach { item ->
+                        val path = (item as? Map<*, *>)?.get("path") as? String ?: error("ULTRA_CATALOG_COMPONENT_SOURCE")
+                        inputs += File(path)
+                    }
+                }
             }
             inputs.distinctBy { it.absolutePath }
         }
-    })
+    targetFiles.from(catalogPlanPath.map { catalogInputs(it) }, componentCatalogPlanPath.map { catalogInputs(it) })
     targetFiles.from(targetArguments.map { selected -> selected.filterKeys { it != "credential-symbol" }
         .flatMap { (name, path) ->
             val file = rootProject.file(path)
@@ -958,6 +1194,7 @@ val packageUltraInitBridge = tasks.register<PackageUltraInitBridge>("packageUltr
     assetsDirectory.set(layout.buildDirectory.dir("generated/ultraInitBridgeAssets"))
     receiptFile.set(layout.buildDirectory.file("reports/ultraInitBridge/package-receipt.json"))
 }
+packageUltraManagerClaim.configure { dependsOn(packageUltraInitBridge) }
 androidComponents.onVariants { variant ->
     if (ultraManagerClaimDirectory != null) {
         variant.sources.assets?.addGeneratedSourceDirectory(packageUltraManagerClaim,
@@ -966,7 +1203,8 @@ androidComponents.onVariants { variant ->
     // Normal uses its embedded KMI modules; Ultra boot uses the image patcher.
     // Only the separate Ultra init_boot carrier consumes this target-specific bundle.
     // Any supplied bridge input still selects the complete, strict packaging task.
-    if (ultraInitBridgeArguments.isNotEmpty()) {
+    if (ultraInitBridgeArguments.isNotEmpty() || ultraInitBridgeComponentPlan.get().isNotEmpty() ||
+        providers.gradleProperty("maplesuInitBridge.catalog-plan").isPresent) {
         variant.sources.assets?.addGeneratedSourceDirectory(packageUltraInitBridge, PackageUltraInitBridge::assetsDirectory)
     }
     variant.sources.assets?.addGeneratedSourceDirectory(packagePolicyHooks, PackagePolicyHooks::assetsDirectory)
@@ -1042,9 +1280,16 @@ kotlin {
 
 // Identity is generated from the same release manifest consumed by BuildConfig.
 val verifyUltraSdkIdentity by tasks.registering(Exec::class) {
-    onlyIf { ultraSdkDirectory.resolve("SDK-RELEASE.json").isFile }
+    inputs.files(rootProject.file("scripts/sync-ultra-sdk-identity.py"),
+        rootProject.file("scripts/source_sdk_delivery.py"))
+    inputs.dir(ultraSdkDirectory)
     workingDir(rootProject.projectDir)
     doFirst {
+        check(ultraSdkIdentityManifest?.get("rootKeyRequired") == false &&
+            ultraSdkIdentityManifest.ultraSdkObject("sourceBuild") != null &&
+            ultraSdkIdentityManifest.ultraSdkObject("helper")?.get("keyless") == true) {
+            "Ultra requires a verified keyless source SDK delivery; rebuild and select it with maplesuUltraSdkDirectory"
+        }
         val python = providers.gradleProperty("maplesuPython")
             .orElse(providers.environmentVariable("MAPLESU_PYTHON")).getOrElse("python")
         commandLine(python, rootProject.file("scripts/sync-ultra-sdk-identity.py"), "--check",

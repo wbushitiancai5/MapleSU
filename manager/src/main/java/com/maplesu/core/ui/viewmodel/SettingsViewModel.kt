@@ -25,6 +25,8 @@ import com.maplesu.core.Natives
 import com.maplesu.core.ui.screen.settings.AppearancePrefsSnapshot
 import com.maplesu.core.ui.screen.settings.SettingsSnapshotCache
 import com.maplesu.core.ui.screen.settings.SettingsUiState
+import com.maplesu.core.ui.screen.settings.currentUltraComponentDiagnosticSnapshot
+import com.maplesu.core.ui.screen.settings.ultraComponentDiagnosticObservations
 import com.maplesu.core.ui.screen.settings.statusRes
 import com.maplesu.core.ui.screen.settings.NormalHiddenUi
 import com.maplesu.core.ui.screen.settings.NormalHiddenFailure
@@ -82,13 +84,27 @@ class SettingsViewModel(
     init {
         // Visible screens own refresh; pager precomposition only consumes the local snapshot.
         viewModelScope.launch {
-            com.maplesu.core.ui.security.HiddenFactsSignal.revision.collectLatest {
+            kotlinx.coroutines.flow.combine(
+                com.maplesu.core.ui.security.HiddenFactsSignal.revision,
+                dev.maplesu.manager.runtime.ultra.UltraEnvironmentUpgrade.installedKernelRevision,
+                dev.maplesu.manager.workmode.ui.WorkModeSwitchSession.pendingFlow,
+                ultraComponentDiagnosticObservations,
+            ) { _, _, _, _ -> Unit }.collectLatest {
                 // 只读取内存/prefs 确认事实，不等慢 root 读取才收起模式信息。
                 // 不调用 refresh()：readState() 本身会发出该信号，否则会形成 root 读取循环。
-                val masked = withContext(Dispatchers.IO) { mustMaskModeUi() }
+                val activation = dev.maplesu.manager.workmode.ModeRuntime.activation
+                val hiddenRevision = com.maplesu.core.ui.security.HiddenFactsSignal.revision.value
+                val (masked, kernelUpdate, diagnostic) = withContext(Dispatchers.IO) {
+                    Triple(mustMaskModeUi(), canOfferInstalledKernelUpdate(),
+                        currentUltraComponentDiagnosticSnapshot(ksuApp))
+                }
                 if (masked) {
                     _uiState.update { state ->
-                        state.copy(hiddenMasked = true, workModeEntry = WorkModeEntryPolicy.NONE,
+                        if (activation !== dev.maplesu.manager.workmode.ModeRuntime.activation ||
+                            hiddenRevision != com.maplesu.core.ui.security.HiddenFactsSignal.revision.value) state
+                        else state.copy(hiddenMasked = true, installedKernelUpdateRequired = kernelUpdate,
+                            ultraComponentDiagnostic = diagnostic,
+                            workModeEntry = WorkModeEntryPolicy.NONE,
                             liteHiddenCard = LiteHiddenCardUi.HIDDEN, showWebUiSelfCheck = false)
                     }
                 } else if (refreshJob != null) {
@@ -109,6 +125,8 @@ class SettingsViewModel(
             SettingsUiState(modePolicy = policy, capabilities = dev.maplesu.manager.workmode.ModeRuntime.capabilities)
         }.copy(
             hiddenMasked = true,
+            installedKernelUpdateRequired = false,
+            ultraComponentDiagnostic = null,
             workModeEntry = WorkModeEntryPolicy.NONE,
             showWebUiSelfCheck = false,
             liteHiddenCard = LiteHiddenCardUi.HIDDEN,
@@ -128,12 +146,26 @@ class SettingsViewModel(
         return runCatching { currentWorkModeHiddenMask() }.getOrDefault(true)
     }
 
+    private fun canOfferInstalledKernelUpdate(): Boolean = runCatching {
+        com.maplesu.core.ui.screen.settings.installedUltraUpgradeVisible(
+            mode = dev.maplesu.manager.workmode.ModeRuntime.active,
+            installed = dev.maplesu.manager.runtime.ultra.UltraEnvironmentUpgrade.installedKernelKnown(ksuApp),
+            updateRequired = dev.maplesu.manager.runtime.ultra.UltraEnvironmentUpgrade.installedKernelUpdateRequired(ksuApp),
+            hidden = com.maplesu.core.ui.security.HiddenStartupConfirm.masking(ksuApp) ||
+                com.maplesu.core.ui.security.HiddenStartupConfirm.current(ksuApp) ||
+                com.maplesu.core.ui.security.HiddenStartupConfirm.isPending(ksuApp),
+            pending = dev.maplesu.manager.workmode.ui.WorkModeSwitchSession.pending,
+        )
+    }.getOrDefault(false)
+
     /** Reuse confirmed startup facts before slower settings reads; no root/SDK calls here. */
     private fun publishKnownModeUi(managerValid: Boolean? = null) {
         val hiddenRevision = com.maplesu.core.ui.security.HiddenFactsSignal.revision.value
         val mode = dev.maplesu.manager.workmode.ModeRuntime.active
+        val activation = dev.maplesu.manager.workmode.ModeRuntime.activation
         val policy = SettingsModePolicy.forMode(mode)
         val masked = mustMaskModeUi()
+        val diagnostic = currentUltraComponentDiagnosticSnapshot(ksuApp)
         val entry = if (masked) WorkModeEntryPolicy.NONE else currentWorkModeEntryPolicy()
         val hiddenCard = if (!masked && policy.mayRead(SettingsDataSource.LITE_HIDDEN) &&
             com.maplesu.core.ui.security.LiteHiddenRuntime.hasRealObservation()) {
@@ -144,12 +176,15 @@ class SettingsViewModel(
         } else LiteHiddenCardUi.HIDDEN
         _uiState.update { current ->
             if (hiddenRevision != com.maplesu.core.ui.security.HiddenFactsSignal.revision.value ||
-                mode != dev.maplesu.manager.workmode.ModeRuntime.active) current
+                mode != dev.maplesu.manager.workmode.ModeRuntime.active ||
+                activation !== dev.maplesu.manager.workmode.ModeRuntime.activation) current
             else current.copy(
                 modePolicy = policy,
                 capabilities = dev.maplesu.manager.workmode.ModeRuntime.capabilities,
                 managerValid = managerValid ?: current.managerValid,
                 hiddenMasked = masked,
+                installedKernelUpdateRequired = canOfferInstalledKernelUpdate(),
+                ultraComponentDiagnostic = diagnostic,
                 workModeEntry = entry,
                 liteHiddenCard = hiddenCard,
                 showWebUiSelfCheck = policy.shows(SettingsSection.WEBUI_SELF_CHECK) && !masked &&
@@ -357,6 +392,7 @@ class SettingsViewModel(
 
             // 管理器可用性与工作模式入口（旧实现在组合期/主线程读 JNI）。
             val hiddenMasked = mustMaskModeUi()
+            val diagnostic = currentUltraComponentDiagnosticSnapshot(ksuApp)
             val workModeEntry = runCatching { currentWorkModeEntryPolicy() }
                 .getOrDefault(WorkModeEntryPolicy.NONE)
             val appearance = readAppearance(prev.appearance)
@@ -372,6 +408,8 @@ class SettingsViewModel(
                     capabilities = capabilities,
                     managerValid = managerValid,
                     hiddenMasked = hiddenMasked,
+                    installedKernelUpdateRequired = canOfferInstalledKernelUpdate(),
+                    ultraComponentDiagnostic = diagnostic,
                     workModeEntry = if (hiddenMasked) WorkModeEntryPolicy.NONE else workModeEntry,
                     appearance = if (acceptPreferences) appearance else it.appearance,
                     bFeatures = if (acceptPreferences) bFeatures else it.bFeatures,

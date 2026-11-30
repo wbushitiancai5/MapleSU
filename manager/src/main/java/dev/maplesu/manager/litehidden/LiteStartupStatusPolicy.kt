@@ -64,8 +64,8 @@ data class LiteStartupFacts(
      */
     val detectedState: ModeState? = null,
     /**
-     * Ultra 已配对（`maplesu-ultra/keyVerified`）。
-     * 只有「Ultra 环境 Running **且**已配对」才当已安装证据 —— 与写入种子的条件同一套判据。
+     * 当前 boot 已观测到 Ultra 运行通道；字段名保留旧调用兼容。
+     * 只有「Ultra 环境 Running 且通道已确认」才当已安装证据，与写入种子的判据一致。
      * 这个字段只在 IO 线程（`probeRoot = true`）读，主线程首帧一律 false，不额外读磁盘。
      */
     val ultraPaired: Boolean = false,
@@ -258,7 +258,7 @@ object LiteStartupStatusPolicy {
      * 已安装证据（不含"模式已判定为 LITE"这一条，KSU 模式下整体不参与）：
      *   ① 本地证据（凭据 / 六态 A 态）；
      *   ② **判定中窗口**里的持久化种子（判定落定后作废，避免把"真没装"永久说成已安装）；
-     *   ③ Ultra 环境 Running **且**已配对（"检测到 Ultra 环境就优先显示已安装"）。
+     *   ③ Ultra 环境 Running 且当前通道已确认（只作安装展示证据）。
      */
     fun hasInstalledEvidence(facts: LiteStartupFacts): Boolean =
         hasLocalLiteEvidence(facts) ||
@@ -319,14 +319,15 @@ object LiteStartupStatusPolicy {
      * - 隐身 → 不动；
      * - 已判定为 KSU → 清（明确不是 Lite，别留过期种子）；
      * - 有证据 → 写（模式/六态/凭据/Ultra 任一确定即写，符合"结果确定时写入"）；
-     * - 判定已落定但什么证据都没有 → 清（真的没装，别让下次冷启动继续显示已安装）；
-     * - 判定中且无证据 → 不动（还轮不到它下结论）。
+     * - 确定不是 Lite 且没有安装证据 → 清；
+     * - 判定中或本轮仍未知 → 不动，已完成不等于已确认未安装。
      */
     fun hintUpdate(facts: LiteStartupFacts): HomeLiteHintUpdate = when {
         facts.stealthOn -> HomeLiteHintUpdate.NONE
         facts.ksuMode -> HomeLiteHintUpdate.CLEAR
         hintEvidence(facts) != null -> HomeLiteHintUpdate.WRITE
-        facts.modeSettled -> HomeLiteHintUpdate.CLEAR
+        facts.modeSettled && facts.detectedState != null &&
+            facts.detectedState != ModeState.INDETERMINATE -> HomeLiteHintUpdate.CLEAR
         else -> HomeLiteHintUpdate.NONE
     }
 
