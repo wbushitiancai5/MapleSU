@@ -1,9 +1,31 @@
-name: Build MapleSU Manager APK Only
+name: Build MapleSU Full (6.6 Android15 GKI)
 on:
   workflow_dispatch:
+    inputs:
+      kmi:
+        description: 6.6内核KMI（默认 6.6-android15-6，用uname -r核对）
+        default: 6.6-android15-6
+        required: true
 jobs:
+  build-lkm:
+    runs-on: ubuntu-latest
+    outputs:
+      ko_file: ${{ steps.export-ko.outputs.ko }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MapleSU LKM 6.6
+        run: |
+          bash ./scripts/build_lkm.sh aarch64 ${{ github.event.inputs.kmi }}
+      - id: export-ko
+        run: echo "ko=out/maple.ko" >> $GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maple-ko-${{ github.event.inputs.kmi }}
+          path: out/maple.ko
+
   build-apk:
     runs-on: ubuntu-latest
+    needs: build-lkm
     steps:
       - uses: actions/checkout@v4
       - name: Setup JDK17
@@ -11,13 +33,36 @@ jobs:
         with:
           java-version: '17'
           distribution: 'temurin'
-      - name: Build debug APK
+      - name: Build Debug Manager APK（自带签名，直接安装）
         run: |
           cd manager
           chmod +x gradlew
           ./gradlew clean assembleDebug
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: MapleSU-Manager
+          name: MapleSU-Manager-Debug
           path: manager/app/build/outputs/apk/debug/app-debug.apk
+
+  package-zip:
+    runs-on: ubuntu-latest
+    needs: [build-lkm, build-apk]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download ko
+        uses: actions/download-artifact@v4
+        with:
+          name: maple-ko-${{ github.event.inputs.kmi }}
+          path: pkg/
+      - name: Download APK
+        uses: actions/download-artifact@v4
+        with:
+          name: MapleSU-Manager-Debug
+          path: pkg/
+      - name: Package full zip
+        run: |
+          cd pkg
+          zip -r MapleSU-6.6-GKI-${{ github.event.inputs.kmi }}.zip maple.ko app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MapleSU-Full-6.6-GKI
+          path: pkg/MapleSU-6.6-GKI-*.zip
